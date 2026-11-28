@@ -7,6 +7,46 @@ greedy correctness gate, long-context needle check, control/candidate/control in
 checks are recorded. Full experiment log and status: [PLAN.md](PLAN.md); ceilings: [THEORY.md](THEORY.md), re-measured on S32 in
 [THEORY-v2.md](THEORY-v2.md).
 
+## S41: winner = S39 (padding fix) on bartowski IQ4_XS (2026-11-28, 32k, bench.py --long 32768, guarded, 2 rounds)
+
+**New best at 32k: S41** (`scripts/inkling/serve.sh start S41`, default of `~/startInkling@32k.sh` and the 64k / 130k
+launchers) = S39 with the staging-slot padding fix on bartowski's `Inkling-2-Mini-IQ4_XS.gguf` (15.1 GB; the chart
+marks the model switches at Q9 and S40). vs the old default S37 + ggml-org IQ4_NL: decode **+15 %**, prefill **+37 %**
+(958 tok) / **+20 %** (4,724) / **+13 %** (25.7k), with the same eval scores.
+
+Model files, all S39, same session (2 rounds each):
+
+| file | size | decode | prefill 958 / 4,724 | prefill 25.7k | decode after 25.7k |
+|---|---:|---:|---:|---:|---:|
+| ggml-org IQ4_NL (previous) | 17.6 GB | 42.4 | 942 / 1,437 | 1,625 | 38.3 |
+| Unsloth UD-Q4_K_M | 16.6 GB | 40.4 | 985 / 1,346 | 1,496 | 35.8 |
+| bartowski IQ4_NL | 16.1 GB | 45.7 | 1,038 / 1,517 | 1,710 | 40.3 |
+| **bartowski IQ4_XS** | **15.1 GB** | **49.3** | **1,146 / 1,578** | **1,716** | **43.3** |
+| bartowski IQ3_XXS (after the fix) | 13.3 GB | 51.6 | 1,212 / 1,579 | 1,667 | 45.0 |
+
+The ggml-org file keeps the experts of layers 20-23 in Q8_0 (twice the bytes); bartowski's are 4-bit throughout.
+IQ3_XXS is only 1-6 % faster than IQ4_XS (its codebook decoding costs CPU time) and was not evaluated in full.
+
+Quality (`~/eval-runs-20261122-inkling/deep-eval`, model card sampling, thinking, same launcher and cache for both):
+
+| | ggml-org IQ4_NL | bartowski IQ4_XS |
+|---|---:|---:|
+| v1 (3 runs) | 48/48 | 48/48 |
+| v2 (4 samples) | 84/88 | 84/88 |
+| v3 (6 samples) | 58/60 | 57/60 |
+| v4 native tools (4 runs) | 4/4 | 4/4 |
+
+S39 vs S37 on IQ4_XS (same session): decode 50.4 vs 50.3, prefill 1,148 / 1,560 / 1,685 vs 986 / 1,414 / 1,578 (+16.5 /
++10.3 / +6.8 %), decode after 25.7k 44.6 vs 44.0.
+
+**The S39 bug (6ed80b1c8).** With the IQ3_XXS file S39 crashed (CUDA illegal memory access in the backend sampler). Not a
+race: MMQ reads the row padding after a quantized tensor and multiplies it by zeros; in a staging slot that padding held
+the bytes of an earlier, larger tensor (the IQ3_XXS file's down experts alternate Q5_0 / IQ4_NL), which decode to Inf/NaN
+as IQ4_NL scales. Logits became garbage ("GGGG"), the sampler's argmax returned -1. Found by tracing the nodes, bisecting
+the placement by tensor kind and checking for NaN per node; compute-sanitizer saw nothing (all reads are in bounds).
+Uniform files never hit it. The padding is now zeroed whenever a tensor enters a slot; S38's in-place path had the same
+latent bug. PPL S37 == S39 for IQ4_NL (6.2671) and IQ3_XXS (6.2818).
+
 ## S39: the expert copies are the staging slots (2026-11-28, 32k, bench.py --long 32768, 2 rounds of S37 / S38 / S39)
 
 **New best at 32k: S39** (`scripts/inkling/serve.sh start S39`, default of `~/startInkling@32k.sh`): prefill as fast as

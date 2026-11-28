@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Renders docs/inkling-perf/progress.svg from docs/inkling-perf/progress.tsv (stdlib only, GitHub renders the SVG inline).
 #
-# progress.tsv columns: step  commit  change  vram_mib  pp1k  pp5k  tg1k  tg5k  args  [ctx]
+# progress.tsv columns: step  commit  change  vram_mib  pp1k  pp5k  tg1k  tg5k  args  [ctx]  [marker]
+# marker (optional): a label drawn as a vertical line before the row in both panels (e.g. a model switch).
 # ctx (optional, default 32k): rows with another context are a separate line segment after a divider, not a step.
 # Two panels share the x axis (one row per step): prefill on top, decode below. They have different
 # scales, so they get their own y axes instead of one dual-axis chart.
@@ -45,6 +46,8 @@ text { font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fil
 .m1 { fill: #2a78d6; stroke: #fcfcfb; stroke-width: 2; }
 .m2 { fill: #eb6834; stroke: #fcfcfb; stroke-width: 2; }
 .val { fill: #0b0b0b; font-size: 11px; font-weight: 600; }
+.mark { stroke: #7a4fc9; stroke-width: 1.5; stroke-dasharray: 5 4; }
+.marktext { fill: #7a4fc9; font-size: 11px; font-weight: 600; }
 @media (prefers-color-scheme: dark) {
   .bg { fill: #1a1a19; }
   text { fill: #c3c2b7; }
@@ -53,6 +56,7 @@ text { font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fil
   .grid { stroke: #33332f; }
   .base { stroke: #8f8e88; }
   .l1 { stroke: #3987e5; } .l2 { stroke: #d95926; }
+  .mark { stroke: #a585e3; } .marktext { fill: #a585e3; }
   .m1 { fill: #3987e5; stroke: #1a1a19; } .m2 { fill: #d95926; stroke: #1a1a19; }
 }
 """
@@ -75,7 +79,7 @@ out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W
        f'aria-label="Inkling-2-Mini prefill and decode speed per optimization step">',
        f'<style>{CSS}</style>', f'<rect class="bg" width="{W}" height="{H}"/>',
        f'<text class="title" x="{PAD_L}" y="26">Inkling-2-Mini on RTX 3070 8 GB - llama.cpp fork, per optimization step</text>',
-       f'<text x="{PAD_L}" y="44">tokens/s, higher is better. UD-Q4_K_M, 32k ctx, q8_0 KV (q4_0 from S10); IQ4_NL from Q9. From B10: bench.py, decode = median of 6 prompts, 2nd decode line = after a 30k prompt.</text>']
+       f'<text x="{PAD_L}" y="44">tokens/s, higher is better. 32k ctx, q4_0 KV from S10, model switches as dashed lines (UD-Q4_K_M before Q9). From B10: bench.py, 2nd decode line = after a 30k prompt.</text>']
 
 def panel(y0, title, keys, names, unit_note):
     vals = [f(r[k]) for r in rows for k in keys]
@@ -92,6 +96,13 @@ def panel(y0, title, keys, names, unit_note):
         xd = xs[idx[0]] - plot_w/n/2
         out.append(f'<line class="base" x1="{xd:.1f}" x2="{xd:.1f}" y1="{y0 - 4}" y2="{y0 + PANEL_H}" stroke-dasharray="4 4"/>')
         out.append(f'<text class="ptitle" x="{xd + 6:.1f}" y="{y0 + 12}" style="font-size:12px">{html.escape(c)} context</text>')
+    # markers (e.g. model switches): dashed line before the row, label at the top of the panel
+    for i, r in enumerate(rows):
+        m = (r.get('marker') or '').strip()
+        if m:
+            xm = xs[i] - plot_w/n/2
+            out.append(f'<line class="mark" x1="{xm:.1f}" x2="{xm:.1f}" y1="{y0 - 4}" y2="{y0 + PANEL_H}"/>')
+            out.append(f'<text class="marktext" x="{xm - 4:.1f}" y="{y0 + 12}" text-anchor="end">{html.escape(m)}</text>')
     for si, (k, name) in enumerate(zip(keys, names), start=1):
         for c, idx in segs:
             pts = [(xs[i], y(f(rows[i][k]))) for i in idx if f(rows[i][k]) is not None]

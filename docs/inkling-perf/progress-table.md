@@ -38,3 +38,5 @@
 | S37 | + K10 far K/V blocks of the position bias in prefill attention (exact) | `aa67a4377` | 7823 | 838.2 | 1296.0 | 44.28 | 40.11 |
 | S38 | prefill first: S37 + 2 staging slots + experts read in place from the slot | `3e47f40ad` | 7823 | 940.1 | 1448.8 | 42.62 | 37.9 |
 | S39 | + expert copies are the staging slots: 2 slots + in-place reads at the VRAM of 1 slot | `b0b021885` | 7803 | 950.1 | 1443.7 | 43.03 | 37.67 |
+| S40 | default: S37 + bartowski IQ4_XS (15.1 GB, same eval scores as IQ4_NL) | `-` | 7803 | 1004.4 | 1435.0 | 50.6 | 44.0 |
+| S41 | winner: S39 (slot padding fixed) + bartowski IQ4_XS | `6ed80b1c8` | 7803 | 1148.2 | 1560.0 | 50.4 | 44.6 |
