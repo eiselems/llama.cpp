@@ -443,6 +443,7 @@ private:
             bool has_released = false;
             std::vector<ggml_tensor *> views;           // slot tensors by type and shape
             std::vector<char> have;                     // skip mode: experts of src that were uploaded into the slot
+            ggml_tensor * bytes = nullptr;              // the whole slot as bytes, for zeroing the padding after a tensor
         };
 
         bool enabled = false;
@@ -478,6 +479,7 @@ private:
     void expert_prefetch_upload(int si, const ggml_tensor * next);
     void expert_prefetch_init_early();
     void expert_prefetch_claim(ggml_backend_t backend, ggml_tensor * dst);
+    void expert_prefetch_zero_tail(ggml_backend_t backend, int si, const ggml_tensor * t);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

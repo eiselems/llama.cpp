@@ -3499,7 +3499,32 @@ void llama_context::expert_prefetch_claim(ggml_backend_t backend, ggml_tensor * 
         ggml_backend_event_wait(backend, s.uploaded);
         s.src = nullptr;
     }
+    expert_prefetch_zero_tail(backend, si, dst);
     p.inplace_slot = si;
+}
+
+// the matmul kernels read the padding after a quantized tensor (MMQ rows are padded, see ggml_backend_buft_get_alloc_size)
+// and multiply it by zeros; in a slot it holds the bytes of an earlier, larger tensor, which can decode to Inf/NaN.
+// Zero it on the stream that fills the slot.
+void llama_context::expert_prefetch_zero_tail(ggml_backend_t backend, int si, const ggml_tensor * t) {
+    auto & p = prefetch;
+    auto & s = p.slots[si];
+    const size_t n   = ggml_nbytes(t);
+    const size_t end = std::min(ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(p.buf), t), s.size);
+    if (end <= n) {
+        return;
+    }
+    if (s.bytes == nullptr) {
+        s.bytes = ggml_new_tensor_1d(p.ctx, GGML_TYPE_I8, (int64_t) s.size);
+        if (ggml_backend_tensor_alloc(p.buf, s.bytes, (uint8_t *) ggml_backend_buffer_get_base(p.buf) + s.offset) != GGML_STATUS_SUCCESS) {
+            s.bytes = nullptr;
+            return;
+        }
+    }
+    static const std::vector<uint8_t> zeros(64*1024, 0);
+    for (size_t o = n; o < end; o += zeros.size()) {
+        ggml_backend_tensor_set_async(backend, s.bytes, zeros.data(), o, std::min(zeros.size(), end - o));
+    }
 }
 
 // uploads the experts of host tensor next into slot si on the copy stream, after the slot was released
@@ -3532,6 +3557,7 @@ void llama_context::expert_prefetch_upload(int si, const ggml_tensor * next) {
                 e += n;
             }
         }
+        expert_prefetch_zero_tail(p.copy, si, next);
         ggml_backend_event_record(s.uploaded, p.copy);
         s.src = next;
     }
