@@ -30,6 +30,35 @@
 
 // dedup helpers
 
+// LLAMA_ATTN_BIAS_POSITIONS=1: hand the relative-position bias to flash attention as query/cell positions
+// ([n_kv, 2*n_stream]) instead of an [n_kv, n_tokens] index matrix; the kernel derives the index itself
+static bool llama_attn_bias_positions() {
+    static const bool v = [] { const char * e = getenv("LLAMA_ATTN_BIAS_POSITIONS"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+// LLAMA_ATTN_MASK_POSITIONS=1 (with LLAMA_ATTN_BIAS_POSITIONS): full attention layers of ubatches > 32 tokens get no
+// [n_kv, n_tokens] mask, flash attention derives the causal mask from the bias positions (512 MiB less at 128k, ub 2048)
+static bool llama_attn_mask_positions() {
+    static const bool v = [] { const char * e = getenv("LLAMA_ATTN_MASK_POSITIONS"); return e && atoi(e) != 0; }();
+    return v && llama_attn_bias_positions();
+}
+
+// LLAMA_ATTN_BIAS_VIEW=1 (with LLAMA_ATTN_BIAS_POSITIONS): flash attention reads the bias table through the permuted
+// view of the model's [n_bins, n_head, n_query] table instead of the [n_head, n_bins, n_query] copy (exact, no copy,
+// coalesced reads: 1.3-2.2x faster prefill attention on Inkling 2)
+static bool llama_attn_bias_view() {
+    static const bool v = [] { const char * e = getenv("LLAMA_ATTN_BIAS_VIEW"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+// LLAMA_ATTN_BIAS_SINK_FOLD=1 (with LLAMA_ATTN_BIAS_VIEW): the bias table goes to flash attention without the
+// subtraction of the per-query sinks, the kernel subtracts them as it reads the table (same F32 result, one pass less)
+static bool llama_attn_bias_sink_fold() {
+    static const bool v = [] { const char * e = getenv("LLAMA_ATTN_BIAS_SINK_FOLD"); return e && atoi(e) != 0; }();
+    return v;
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
@@ -1451,7 +1480,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        if (bias_positions) {
+            attn_ctx->get_base()->set_input_bias_positions(self_rel_pos, inp_attn->self_attn_mask.rows, ubatch);
+        } else {
+            attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, inp_attn->self_attn_mask.rows, ubatch, extent);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1465,7 +1498,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        if (bias_positions) {
+            attn_ctx->get_swa()->set_input_bias_positions(self_rel_pos_swa, inp_attn->self_attn_mask_swa.rows, ubatch);
+        } else {
+            attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, inp_attn->self_attn_mask_swa.rows, ubatch, extent_swa);
+        }
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1492,27 +1529,23 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     const auto * attn_ctx = mctx->get_attn();
 
-    // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
-
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    res &= bias_positions ? self_rel_pos->ne[1] == 2*inp_attn->self_attn_mask.raw->ne[3] : self_rel_pos->ne[1] == params.ubatch.n_tokens;
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
     }
 
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    res &= bias_positions ? self_rel_pos_swa->ne[1] == 2*inp_attn->self_attn_mask_swa.raw->ne[3] : self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -2395,6 +2428,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
     ggml_tensor * logits = nullptr;
+    ggml_tensor * router_in = cur;
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
@@ -2550,9 +2584,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // decode, LLAMA_MOE_CACHE_PREDICT: the experts the next layer application will likely select, its router on this
+    // router input (the residual stream changes little from one layer to the next); the cache uploads them early
+    ggml_tensor * pred_next = nullptr;
+    if (moe_cache != nullptr && moe_cache->predict_enabled() && n_tokens == 1 && probs_in == nullptr && selected_experts_in == nullptr &&
+            hparams.n_expert_groups <= 1 && il + 1 < (int) model.layers.size() && model.layers[il + 1].ffn_gate_inp != nullptr &&
+            (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID || gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX)) {
+        const llama_layer & next = model.layers[il + 1];
+        ggml_tensor * p = ggml_mul_mat(ctx0, next.ffn_gate_inp, router_in);
+        p = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ? ggml_sigmoid(ctx0, p) : ggml_soft_max(ctx0, p);
+        if (next.ffn_exp_probs_b != nullptr) {
+            p = ggml_add(ctx0, p, next.ffn_exp_probs_b);
+        }
+        pred_next = ggml_argsort_top_k(ctx0, p, hparams.n_expert_used(il + 1));
+        cb(pred_next, "ffn_moe_pred_next", il);
+        ggml_build_forward_expand(gf, pred_next);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, pred_next, weights }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2645,6 +2696,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     GGML_ASSERT(has_gate);
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
+
+                    // host experts in small batches run on the CPU: one fused op instead of nine (one barrier each)
+                    static const bool situ_fused = [] { const char * v = getenv("LLAMA_SITU_FUSED"); return !v || atoi(v) != 0; }();
+                    if (situ_fused && !cached && n_tokens < 32 && down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
+                        cur = ggml_situ(ctx0, cur, up, beta, lb);
+                        cb(cur, "ffn_moe_situ", il);
+                        break;
+                    }
 
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
@@ -3174,12 +3233,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
     auto dense_bias_mask = [&]() {
-        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias_table, 1, 0, 2, 3));
-        ggml_tensor * bias = ggml_get_rows(ctx0, table, bias_indices);
+        ggml_tensor * bias = ggml_get_rows(ctx0, bias_table, bias_indices);
         bias = ggml_reshape_4d(ctx0, bias, q->ne[2], bias_indices->ne[0], q->ne[1], n_stream);
         bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));
         cb(bias, "kq_b", il);
-
         ggml_tensor * mask = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
         mask = ggml_add(ctx0, bias, mask);
         if (cparams.flash_attn) {
@@ -3226,14 +3283,50 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
-
         if (bias_table) {
-            ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
-            auto * dev = model.dev_layer(il);
-            if ((!cparams.offload_kqv && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) || !ggml_backend_dev_supports_op(dev, cur)) {
-                // Keep ordinary flash attention on the layer device.
+            const bool bias_pos = llama_attn_bias_positions(); // see build_inp_mem_hybrid_iswa_rel
+            if (bias_pos) {
+                ggml_flash_attn_ext_add_position_bias(cur, bias_table, bias_indices);
+                if (!kq_mask) {
+                    ggml_flash_attn_ext_set_mask_from_positions(cur);
+                }
+            } else {
+                ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
+            }
+            const auto dev = model.dev_layer(il);
+            if (!cparams.offload_kqv || !dev || !ggml_backend_dev_supports_op(dev, cur)) {
+                GGML_ASSERT(!bias_pos && "LLAMA_ATTN_BIAS_POSITIONS: the attention device does not support the position bias");
                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
                 cur->src[3] = dense_bias_mask();
+            } else if (bias_pos && llama_attn_bias_view() && bias_table->op == GGML_OP_CONT && bias_table->src[0]->op == GGML_OP_PERMUTE) {
+                // read the table through the permuted view: the [n_bins, n_head, n_query] layout before the copy has
+                // consecutive bins (= consecutive cells of a query) next to each other, the copy has n_head floats between them
+                ggml_tensor * view = bias_table->src[0];
+                ggml_tensor * sub  = view->src[0];
+                ggml_tensor * bias_sinks = nullptr;
+                if (llama_attn_bias_sink_fold() && sub->op == GGML_OP_SUB && sub->src[1]->ne[0] == 1 && sub->src[1]->type == GGML_TYPE_F32 &&
+                        sub->src[1]->ne[1] == sub->ne[1] && sub->src[1]->ne[2] == sub->ne[2] && sub->src[1]->ne[3] == 1) {
+                    // LLAMA_ATTN_BIAS_SINK_FOLD: the kernel subtracts the sinks as it reads the table, no pass over the table
+                    view       = ggml_permute(ctx0, sub->src[0], 1, 0, 2, 3);
+                    bias_sinks = ggml_reshape_3d(ctx0, sub->src[1], 1, sub->src[1]->ne[1], sub->src[1]->ne[2]);
+                }
+                ggml_flash_attn_ext_add_position_bias(cur, view, bias_indices);
+                if (bias_sinks) {
+                    ggml_flash_attn_ext_add_bias_sinks(cur, bias_sinks);
+                }
+                if (!kq_mask) {
+                    ggml_flash_attn_ext_set_mask_from_positions(cur);
+                }
+            }
+            if (kv_rows && cur->src[6]) {
+                // Looped layers can project Q and the bias on a different device from their KV cache.
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                    auto backend = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_get_device(backend) == dev) {
+                        ggml_backend_sched_set_tensor_backend(sched, cur, backend);
+                        break;
+                    }
+                }
             }
         }
 
@@ -4469,19 +4562,18 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp_attn = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, attn_ctx);
 
-    // dense masks: the bias is gathered by the distance to each cell of the K/V view
     {
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
     }
 
     {
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask_swa.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
     }
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();
@@ -4492,11 +4584,17 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    const bool bias_pos = llama_attn_bias_positions();
+    GGML_ASSERT((!bias_pos || cparams.flash_attn) && "LLAMA_ATTN_BIAS_POSITIONS needs flash attention");
+    inp->bias_positions = bias_pos;
+
+    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->get_attn()->self_attn_mask.raw->ne[0],
+            bias_pos ? 2*inp->get_attn()->self_attn_mask.raw->ne[3] : ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->get_attn()->self_attn_mask_swa.raw->ne[0],
+            bias_pos ? 2*inp->get_attn()->self_attn_mask_swa.raw->ne[3] : ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
@@ -4520,10 +4618,13 @@ ggml_tensor * llm_graph_context::build_attn(
 
     const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
 
-    GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * indices = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, attn_mask.raw, nullptr,
+    // one sequence per stream, causal, no row lists: the mask follows from the positions
+    const bool mask_pos = llama_attn_mask_positions() && !is_swa && bias_table && !attn_mask.rows && n_tokens > 32 &&
+        cparams.causal_attn && (cparams.n_seq_max == 1 || !cparams.kv_unified);
+
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, nullptr, mask_pos ? nullptr : attn_mask.raw, attn_mask.rows,
             sinks, nullptr, kq_scale, il, bias_table, indices);
 }
 

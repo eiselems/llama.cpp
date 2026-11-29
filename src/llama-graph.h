@@ -794,8 +794,7 @@ public:
 };
 
 // hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
-// the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
-// gathered by distance lines up with the mask
+// The visibility mask and distances use the same cache cell order.
 class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid_iswa_rel(
@@ -824,6 +823,7 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the token to the cell, extent for the empty, future and more distant cells
+    bool bias_positions = false;              // LLAMA_ATTN_BIAS_POSITIONS: the tensors below hold positions [n_kv, 2*n_stream]
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
@@ -1358,7 +1358,7 @@ struct llm_graph_context {
                 int64_t   n_kv_max,
                   float   kq_scale,
                     int   il,
-            ggml_tensor * bias_table = nullptr,   // [n_bins, n_head_q, n_tokens]
+            ggml_tensor * bias_table = nullptr,   // [n_head_q, n_bins, n_tokens]
             ggml_tensor * bias_indices = nullptr,
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
@@ -1559,6 +1559,7 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
+    // Gather the per-head bias by distance and add it to the visibility mask.
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
@@ -1566,7 +1567,7 @@ struct llm_graph_context {
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
+            ggml_tensor * bias_table, // [n_head_q, n_bins, n_tokens]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;

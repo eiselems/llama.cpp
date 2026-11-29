@@ -58,6 +58,10 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // --moe-cache-mib auto: replaces the placeholder MoE cache by one that fills the free device memory, see llama_context_params::moe_cache_margin
+    void moe_cache_resize_auto();
+    static constexpr size_t moe_cache_auto_placeholder = 512ull*1024*1024;
+
     void synchronize();
 
     const llama_model   & get_model()   const;
@@ -315,6 +319,7 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static bool sched_place_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, void * user_data);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -425,6 +430,56 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    // opt-in (LLAMA_EXPERT_PREFETCH=1): with op offload, the next host expert tensor of the same kind is uploaded on a
+    // second stream into a staging slot while the current split computes; its split then copies it device to device
+    struct expert_prefetch_state {
+        struct slot {
+            size_t offset = 0;
+            size_t size   = 0;
+            const ggml_tensor * src = nullptr;          // host tensor uploaded (or being uploaded) into the slot
+            ggml_backend_event_t uploaded = nullptr;    // recorded on the copy stream after the upload
+            ggml_backend_event_t released = nullptr;    // recorded on the compute stream after the slot was read
+            bool has_released = false;
+            std::vector<ggml_tensor *> views;           // slot tensors by type and shape
+            std::vector<char> have;                     // skip mode: experts of src that were uploaded into the slot
+            ggml_tensor * bytes = nullptr;              // the whole slot as bytes, for zeroing the padding after a tensor
+        };
+
+        bool enabled = false;
+        bool failed  = false;
+        bool single  = false;  // LLAMA_EXPERT_PREFETCH=3: one staging slot for all expert tensors
+        bool skip    = false;  // LLAMA_EXPERT_PREFETCH_SKIP=1: do not upload experts that are in the MoE cache
+        bool inplace = false;  // LLAMA_EXPERT_PREFETCH_INPLACE=1 (two slots): the split reads the experts from the slot, no copy
+        bool place   = false;  // LLAMA_EXPERT_PREFETCH_PLACE=1 (with inplace): the copies of the expert weights are the slots
+                               // themselves, the compute buffer holds no expert copy (more memory for the MoE cache)
+        int  inplace_slot = -1;                         // slot read in place by the previous split, released at the next copy
+        const ggml_tensor * deferred[2] = { nullptr, nullptr }; // next tensor to upload into a slot once it is released
+        std::map<ggml_tensor *, std::pair<void *, void *>> redirected; // copy dst -> {its own data, the slot data it reads}
+        ggml_context * ctx_run = nullptr; // views for the per-run copies of the skip mode
+        ggml_backend_t compute = nullptr;
+        ggml_backend_t copy    = nullptr;               // second backend instance on the same device: its own stream
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_context * ctx = nullptr;
+        slot slots[2];                                  // 0: gate/up/gate_up experts, 1: down experts
+        std::vector<const ggml_tensor *> order;         // host expert tensors in the order of the previous graph
+        std::vector<const ggml_tensor *> cur;           // ... of the current graph
+        size_t n_hit = 0, n_miss = 0, n_direct = 0;
+
+        ~expert_prefetch_state();
+    };
+
+    expert_prefetch_state prefetch;
+
+    // returns true if dst was filled from a prefetched slot
+    bool expert_prefetch_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+    bool expert_prefetch_init(ggml_backend_t backend);
+    ggml_tensor * expert_prefetch_view(int si, const ggml_tensor * like);
+    void expert_prefetch_serve_runs(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_tensor * slot, const std::vector<char> & have);
+    void expert_prefetch_upload(int si, const ggml_tensor * next);
+    void expert_prefetch_init_early();
+    void expert_prefetch_claim(ggml_backend_t backend, ggml_tensor * dst);
+    void expert_prefetch_zero_tail(ggml_backend_t backend, int si, const ggml_tensor * t);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
