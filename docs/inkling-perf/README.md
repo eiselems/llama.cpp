@@ -1,4 +1,4 @@
-# Inkling-2-Mini perf log (fork branch `inkling-2-perf-improvement`)
+# Inkling-2-Mini perf log (fork branches `inkling-2-perf-improvement`, `inkling-2-perf-merge`)
 
 RTX 3070 8 GB, Ryzen 5 5600X, 32 GB RAM. Unsloth `Inkling-2-Mini-UD-Q4_K_M`, 32k ctx, experts in RAM.
 Rows S0-S12: `scripts/inkling-bench.sh` (one repeated prompt, 128 tokens, single sample). Rows from B10 on:
