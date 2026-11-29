@@ -8,6 +8,7 @@ import importlib.util, math, os, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("mct", os.path.join(here, "..", "moe-cache-tune.py"))
+assert spec is not None and spec.loader is not None
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
 SKIP = 40  # decode tokens to warm the cache up before counting

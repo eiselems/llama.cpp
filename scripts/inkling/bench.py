@@ -112,7 +112,7 @@ def document(tokens, seed, needles=3):
     Token count is approximate: the real count comes back as prompt_tokens and is what gets reported."""
     rng = random.Random(seed)
     n_words = int(tokens / 1.6)
-    words = [rng.choice(WORDS) for _ in range(n_words)]
+    words: list[str] = [rng.choice(WORDS) for _ in range(n_words)]
     codes = ["".join(rng.choices(string.ascii_uppercase + string.digits, k=8)) for _ in range(needles)]
     for i, c in enumerate(codes):
         pos = int(n_words * (i + 1) / (needles + 1))
@@ -285,5 +285,7 @@ if __name__ == "__main__":
     if a[0] == "show":
         show(*(a[1:2]))
     else:
-        opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
-        run(a[1], long_ctx=int(opt("--long")) if opt("--long") else None, skip_cn="--skip-cN" in a, reps=int(opt("--reps", 6)))
+        def opt(k: str) -> str | None:
+            return a[a.index(k) + 1] if k in a else None
+        long_ctx = opt("--long")
+        run(a[1], long_ctx=int(long_ctx) if long_ctx else None, skip_cn="--skip-cN" in a, reps=int(opt("--reps") or 6))

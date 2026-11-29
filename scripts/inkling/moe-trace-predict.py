@@ -2,8 +2,10 @@
 # Idea 6 analysis: replay a LLAMA_MOE_CACHE_TRACE with dedup keys (Inkling 2: slots p, p+18, p+30 share layer p),
 # classify each decode miss by where it was last used, optionally simulate background uploads of CPU-computed
 # loop experts (mode "fill"). Usage: moe-trace-predict.py TRACE CACHE_MIB CPU_SHARE base|fill
-import sys, importlib.util, collections
-spec = importlib.util.spec_from_file_location("mct", "/home/eiselems/Work/llama-cpp/llama.cpp-inkling-perf/scripts/moe-cache-tune.py")
+import os, sys, importlib.util, collections
+here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("mct", os.path.join(here, "..", "moe-cache-tune.py"))
+assert spec is not None and spec.loader is not None
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 n_layer, n_used, groups, recs = m.read_trace(sys.argv[1])
 SIZE, SHARE, SKIP = float(sys.argv[2]), float(sys.argv[3]), 40
