@@ -473,6 +473,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1200,6 +1201,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * lb*tanh(b/lb) (lb <= 0: b), in one pass (CPU)
+    GGML_API struct ggml_tensor * ggml_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 lb);
 
     GGML_API struct ggml_tensor * ggml_swiglu_oai(
             struct ggml_context * ctx,
@@ -2317,12 +2326,33 @@ extern "C" {
 
     GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
 
-    // Add table[indices[key, query], head, query] to the mask, in F32.
-    // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[0]).
+    // Add table[head, indices[key, query], query] to the mask before its F16 rounding.
+    // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[1]).
     GGML_API void ggml_flash_attn_ext_add_indexed_bias(
             struct ggml_tensor * a,
             struct ggml_tensor * table,
             struct ggml_tensor * indices);
+
+    // The same bias, with the index derived from positions instead of read from an [n_kv, n_query] matrix:
+    // positions is I32 [n_kv, 2*n_stream]: row 2*s holds the position of each mask column (KV cell) of stream s, -1 if
+    // the cell is empty, row 2*s+1 the positions of the queries of stream s (the first ne01 entries). The index is
+    // d = query_pos - cell_pos if the cell is valid and 0 <= d < table->ne[1] - 1, else table->ne[1] - 1.
+    GGML_API void ggml_flash_attn_ext_add_position_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * positions);
+
+    GGML_API bool ggml_flash_attn_ext_bias_from_positions(const struct ggml_tensor * a);
+
+    // With the position bias and no mask: flash attention derives the causal mask of one sequence from the same
+    // positions: query q sees mask column k if 0 <= cell_pos[k] <= query_pos[q]. Saves the [n_kv, n_query] f16 mask.
+    GGML_API void ggml_flash_attn_ext_set_mask_from_positions(struct ggml_tensor * a);
+
+    // per-query sink logits [1, n_head, n_query*n_stream] (src[8]) that the backend subtracts from the bias table
+    // entries as it reads them: the table is then table - sinks without a separate pass over it
+    GGML_API void ggml_flash_attn_ext_add_bias_sinks(struct ggml_tensor * a, struct ggml_tensor * sinks);
+
+    GGML_API bool ggml_flash_attn_ext_mask_from_positions(const struct ggml_tensor * a);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

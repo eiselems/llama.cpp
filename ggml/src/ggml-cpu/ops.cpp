@@ -3522,6 +3522,41 @@ static void ggml_compute_forward_swiglu(
     }
 }
 
+// ggml_compute_forward_situ: the same float operations as the scale/tanh/sigmoid/mul ops it replaces, so the same results
+
+static void ggml_compute_forward_situ(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_ASSERT(src1 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(src1) && ggml_is_contiguous_1(dst));
+
+    const int nc = src0->ne[0];
+    const int nr = ggml_nrows(src0);
+    GGML_ASSERT(dst->ne[0] == nc && ggml_nrows(dst) == nr);
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+    const float inv_beta = 1.0f/beta;
+    const float inv_lb   = lb > 0.0f ? 1.0f/lb : 0.0f;
+
+    const int dr  = (nr + params->nth - 1)/params->nth;
+    const int ir0 = dr*params->ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int i1 = ir0; i1 < ir1; i1++) {
+        const float * g = (const float *) ((const char *) src0->data + i1*src0->nb[1]);
+        const float * u = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+        float       * y = (float *) ((char *) dst->data + i1*dst->nb[1]);
+        for (int k = 0; k < nc; k++) {
+            const float act = (tanhf(g[k]*inv_beta)*beta)*(1.f/(1.f + expf(-g[k])));
+            const float up  = lb > 0.0f ? tanhf(u[k]*inv_lb)*lb : u[k];
+            y[k] = act*up;
+        }
+    }
+}
+
 // ggml_compute_forward_swiglu_oai
 
 static void ggml_compute_forward_swiglu_oai_f32(
@@ -9024,7 +9059,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const int64_t rv2 = neq2/nev2;
     const int64_t rv3 = neq3/nev3;
 
-    const int64_t n_bins = bias_table ? bias_table->ne[0] : 0;
+    // bias table [n_head, n_bins, n_query*n_stream], any strides (ggml_flash_attn_ext_add_indexed_bias)
+    const int64_t n_bins = bias_table ? bias_table->ne[1] : 0;
 
     // parallelize by q rows using ggml_vec_dot_f32
 
@@ -9090,7 +9126,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
         // bias rows of this query and head, queries of all streams are flattened
-        const float   * bias = bias_table   ? (const float   *) ((const char *) bias_table->data   + (iq3*neq1 + iq1)*bias_table->nb[2] + iq2*bias_table->nb[1]) : nullptr;
+        const char    * bias = bias_table   ? (const char    *) bias_table->data + (iq3*neq1 + iq1)*bias_table->nb[2] + iq2*bias_table->nb[0] : nullptr;
         const int32_t * bins = bias_indices ? (const int32_t *) ((const char *) bias_indices->data + (iq3*neq1 + iq1)*bias_indices->nb[1]) : nullptr;
 
         // online softmax / attention
@@ -9101,7 +9137,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
-                mv += bias[bins[ic]];
+                // added before the F16 rounding of the mask, as the dense mask + bias that it replaces
+                mv = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(mv + *(const float *) (bias + bins[ic]*bias_table->nb[1])));
             }
             mv *= slope;
             if (mv == -INFINITY) {
@@ -9283,7 +9320,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
     const ggml_tensor * bias_table   = dst->src[6];
     const ggml_tensor * bias_indices = dst->src[7];
-    const int64_t n_bins = bias_table ? bias_table->ne[0] : 0;
+    const int64_t n_bins = bias_table ? bias_table->ne[1] : 0;
 
     int ir = ir0;
     while (ir < ir1) {
@@ -9363,13 +9400,13 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 bool can_skip = true;
                 for (int tq = 0; tq < tile_rows; tq++) {
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-                    const float   * bias = bias_table   ? (const float   *) ((const char *) bias_table->data   + (iq3*neq1 + iq1 + tq)*bias_table->nb[2] + iq2*bias_table->nb[1]) : nullptr;
+                    const char    * bias = bias_table   ? (const char    *) bias_table->data + (iq3*neq1 + iq1 + tq)*bias_table->nb[2] + iq2*bias_table->nb[0] : nullptr;
                     const int32_t * bins = bias_indices ? (const int32_t *) ((const char *) bias_indices->data + (iq3*neq1 + iq1 + tq)*bias_indices->nb[1]) : nullptr;
                     for (int tk = 0; tk < kv_tile; tk++) {
                         float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (bias) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
-                            m += bias[bins[ic + tk]];
+                            m = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(m + *(const float *) (bias + bins[ic + tk]*bias_table->nb[1])));
                         }
                         mask32[tq * KV_TILE_SZ + tk] = slope * m;
                         if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
@@ -10660,6 +10697,10 @@ void ggml_compute_forward_glu(
         case GGML_GLU_OP_SWIGLU_OAI:
             {
                 ggml_compute_forward_swiglu_oai(params, dst);
+            } break;
+        case GGML_GLU_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, dst);
             } break;
         case GGML_GLU_OP_GEGLU_ERF:
             {

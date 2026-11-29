@@ -17749,8 +17749,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if ((vk_tensor_offset(op) + op->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                     return false;
                 }
-                if (ggml_flash_attn_ext_has_indexed_bias(op) &&
-                    ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
+                // the Vulkan kernels read the bias table as [n_bins, n_head, n_query]; this tree's ggml_flash_attn_ext_add_indexed_bias
+                // makes [n_head, n_bins, n_query] (see ggml.h), so the indexed bias stays on the backends that implement that layout
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                     return false;
                 }
                 if (const ggml_tensor * kv_rows = op->src[5]) {

@@ -355,6 +355,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_margin    = params.moe_cache_margin;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -593,11 +594,20 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        const bool moe_cache_auto = cparams.moe_cache_size == LLAMA_MOE_CACHE_AUTO;
+        if (moe_cache_auto) {
+            // first a small cache, so the compute buffers are reserved for a graph that reads the cache
+            cparams.moe_cache_size = moe_cache_auto_placeholder;
+        }
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
         sched_reserve();
+
+        if (moe_cache_auto && !model.no_alloc()) {
+            moe_cache_resize_auto();
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -763,7 +773,87 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
+    if (const char * v = getenv("LLAMA_EXPERT_PREFETCH"); v != nullptr && atoi(v) != 0 && params.op_offload) {
+        prefetch.enabled = true;
+        prefetch.single  = atoi(v) == 3; // 3: one slot shared by all expert tensors (less VRAM)
+        if (const char * k = getenv("LLAMA_EXPERT_PREFETCH_SKIP"); k != nullptr && atoi(k) != 0) {
+            prefetch.skip = true;
+        }
+        if (const char * k = getenv("LLAMA_EXPERT_PREFETCH_INPLACE"); k != nullptr && atoi(k) != 0 && !prefetch.single) {
+            prefetch.inplace = true;
+            if (const char * q = getenv("LLAMA_EXPERT_PREFETCH_PLACE"); q != nullptr && atoi(q) != 0) {
+                prefetch.place = true;
+                ggml_backend_sched_set_place_callback(sched.get(), sched_place_experts, this);
+                if (!model.no_alloc()) {
+                    expert_prefetch_init_early(); // the slots exist before the compute buffers are reserved without the copies
+                }
+            }
+        }
+    }
+
     sched_params_cur = params;
+}
+
+// allocates the staging slots of the expert prefetch now (single GPU), instead of on first use
+void llama_context::expert_prefetch_init_early() {
+    if (!prefetch.enabled) {
+        return;
+    }
+    ggml_backend_t gpu   = nullptr;
+    int            n_gpu = 0;
+    for (ggml_backend_t b : backend_ptrs) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpu = b;
+            n_gpu++;
+        }
+    }
+    if (n_gpu == 1) {
+        expert_prefetch_init(gpu);
+    }
+}
+
+void llama_context::moe_cache_resize_auto() {
+    if (!moe_cache) {
+        return; // no layer has its experts in host memory
+    }
+
+    // the expert prefetch allocates its staging slots on first use, allocate them now so the cache leaves room for them
+    expert_prefetch_init_early();
+
+    // the free memory of the devices that hold the cache, plus the placeholder cache that is freed below
+    size_t avail = 0;
+    size_t n_dev = 0;
+    for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr || ggml_backend_buft_is_host(buft)) {
+            continue;
+        }
+        size_t free  = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        avail += free + size;
+        n_dev++;
+    }
+    if (n_dev == 0 || avail == 0) {
+        LLAMA_LOG_WARN("%s: the devices do not report their free memory, keeping the %zu MiB MoE cache\n", __func__, moe_cache_auto_placeholder/(1024*1024));
+        return;
+    }
+    const size_t margin = cparams.moe_cache_margin*n_dev;
+    const size_t size   = avail > margin ? avail - margin : 0;
+    LLAMA_LOG_INFO("%s: MoE cache auto size: %zu MiB = %zu MiB free incl. the placeholder - %zu MiB margin\n", __func__,
+            size/(1024*1024), avail/(1024*1024), margin/(1024*1024));
+
+    moe_cache.reset(); // free the placeholder before allocating the cache
+    cparams.moe_cache_size = size;
+    if (size > 0) {
+        moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share);
+    } else {
+        LLAMA_LOG_WARN("%s: no free memory for the MoE cache, it is disabled\n", __func__);
+    }
+
+    // the graph reads the new cache
+    sched_need_reserve = true;
+    sched_reserve();
 }
 
 void llama_context::sched_reserve() {
@@ -3173,6 +3263,10 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (prefetch.enabled && !prefetch.cur.empty()) {
+        prefetch.order.swap(prefetch.cur);
+        prefetch.cur.clear();
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -3193,7 +3287,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph, lctx->sched.get())) {
+        return true;
+    }
+
+    // the expert weights in host memory: from a prefetched slot if there is one
+    if (lctx->prefetch.enabled && strstr(src->name, "_exps.weight") != nullptr && lctx->expert_prefetch_copy(backend, src, dst, graph)) {
         return true;
     }
 
@@ -3208,11 +3307,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        return false;
-    }
+    // the later loop passes of inkling2_loop read their own views of the host weights (llama_model_inkling2_loop), so a
+    // partial copy is never shared by passes that select different experts
 
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
@@ -3277,6 +3373,382 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     return true;
+}
+
+llama_context::expert_prefetch_state::~expert_prefetch_state() {
+    if (copy) {
+        ggml_backend_synchronize(copy);
+    }
+    for (auto & s : slots) {
+        if (s.uploaded) {
+            ggml_backend_event_free(s.uploaded);
+        }
+        if (s.released) {
+            ggml_backend_event_free(s.released);
+        }
+    }
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+    }
+    if (ctx) {
+        ggml_free(ctx);
+    }
+    if (ctx_run) {
+        ggml_free(ctx_run);
+    }
+    if (copy) {
+        ggml_backend_free(copy);
+    }
+    if (n_hit + n_miss > 0) {
+        LLAMA_LOG_INFO("expert prefetch: %zu tensors from staging, %zu uploaded directly, %zu experts re-uploaded (skip mode)\n", n_hit, n_miss, n_direct);
+    }
+}
+
+static int expert_prefetch_slot_of(const ggml_tensor * t, bool single = false) {
+    return !single && strstr(t->name, "down") != nullptr ? 1 : 0;
+}
+
+bool llama_context::expert_prefetch_init(ggml_backend_t backend) {
+    auto & p = prefetch;
+    if (p.failed) {
+        return false;
+    }
+    if (p.compute) {
+        return p.compute == backend;
+    }
+    p.compute = backend;
+
+    // the largest host expert tensor of each kind
+    size_t size[2] = { 0, 0 };
+    for (const auto & layer : model.layers) {
+        for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+            if (t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+                // the device buffer may pad quantized tensors, size the slots for what the device allocates
+                const size_t sz = ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(backend), t);
+                size[expert_prefetch_slot_of(t)] = std::max(size[expert_prefetch_slot_of(t)], sz);
+            }
+        }
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    p.slots[0].offset = 0;
+    p.slots[0].size   = GGML_PAD(size[0], align);
+    p.slots[1].offset = p.slots[0].size;
+    p.slots[1].size   = GGML_PAD(size[1], align);
+    if (p.single) {
+        // one slot for the next expert tensor of any kind, sized for the largest
+        p.slots[0].size = GGML_PAD(std::max(size[0], size[1]), align);
+        p.slots[1].offset = p.slots[0].size;
+        p.slots[1].size   = 0;
+    }
+
+    auto fail = [&](const char * what) {
+        LLAMA_LOG_WARN("%s: expert prefetch disabled: %s\n", __func__, what);
+        p.failed = true;
+        return false;
+    };
+    if (size[0] == 0 || size[1] == 0) {
+        return fail("no host expert tensors");
+    }
+    p.copy = ggml_backend_dev_init(dev, nullptr);
+    if (!p.copy) {
+        return fail("cannot create a second backend");
+    }
+    p.buf = ggml_backend_buft_alloc_buffer(buft, p.slots[0].size + p.slots[1].size);
+    if (!p.buf) {
+        return fail("cannot allocate the staging slots");
+    }
+    if (p.inplace) {
+        ggml_backend_buffer_clear(p.buf, 0); // the matmuls read the slot padding, no NaNs in it
+    }
+    ggml_init_params ip = { /*.mem_size =*/ 64*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+    p.ctx = ggml_init(ip);
+    for (auto & s : p.slots) {
+        s.uploaded = ggml_backend_event_new(dev);
+        s.released = ggml_backend_event_new(dev);
+        if (!s.uploaded || !s.released) {
+            return fail("no events on this backend");
+        }
+    }
+    LLAMA_LOG_INFO("%s: expert prefetch enabled, staging slots %.2f + %.2f MiB on %s\n", __func__,
+            p.slots[0].size/1024.0/1024.0, p.slots[1].size/1024.0/1024.0, ggml_backend_dev_name(dev));
+    return true;
+}
+
+ggml_tensor * llama_context::expert_prefetch_view(int si, const ggml_tensor * like) {
+    auto & s = prefetch.slots[si];
+    for (ggml_tensor * v : s.views) {
+        if (v->type == like->type && ggml_are_same_shape(v, like)) {
+            return v;
+        }
+    }
+    if (ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(prefetch.buf), like) > s.size || s.views.size() >= 16) {
+        return nullptr;
+    }
+    ggml_tensor * v = ggml_new_tensor(prefetch.ctx, like->type, GGML_MAX_DIMS, like->ne);
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(prefetch.buf) + s.offset;
+    if (ggml_backend_tensor_alloc(prefetch.buf, v, base) != GGML_STATUS_SUCCESS) {
+        return nullptr;
+    }
+    s.views.push_back(v);
+    return v;
+}
+
+// skip mode: fill dst expert by expert from the MoE cache (device copy), the staging slot (device copy) or, if neither
+// holds the expert (the cache changed since the prefetch), from host memory
+void llama_context::expert_prefetch_serve_runs(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_tensor * slot, const std::vector<char> & have) {
+    auto & p = prefetch;
+    if (p.ctx_run == nullptr) {
+        ggml_init_params ip = { /*.mem_size =*/ 4*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+        p.ctx_run = ggml_init(ip);
+    }
+    const int64_t n_exp = src->ne[2];
+    const size_t  esz   = src->nb[2];
+    for (int64_t e = 0; e < n_exp; ) {
+        if (moe_cache) {
+            const int64_t n = moe_cache->copy_experts(backend, src, dst, e, n_exp - 1);
+            if (n > 0) {
+                e += n;
+                continue;
+            }
+        }
+        const char h = e < (int64_t) have.size() ? have[e] : 0;
+        int64_t n = 1;
+        while (e + n < n_exp && (e + n < (int64_t) have.size() ? have[e + n] : 0) == h && !(moe_cache && moe_cache->has_expert(src, e + n))) {
+            n++;
+        }
+        if (h) {
+            ggml_reset(p.ctx_run);
+            ggml_tensor * a = ggml_view_3d(p.ctx_run, slot, slot->ne[0], slot->ne[1], n, slot->nb[1], slot->nb[2], e*slot->nb[2]);
+            ggml_tensor * b = ggml_view_3d(p.ctx_run, dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+            ggml_backend_view_init(a);
+            ggml_backend_view_init(b);
+            ggml_backend_tensor_copy_async(backend, backend, a, b);
+        } else {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + e*esz, e*esz, n*esz);
+            p.n_direct += n;
+        }
+        e += n;
+    }
+}
+
+// LLAMA_EXPERT_PREFETCH_PLACE: the copy of a fused gate_up or down expert tensor is its staging slot
+bool llama_context::sched_place_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    auto & p = lctx->prefetch;
+    if (!p.place || p.failed || p.buf == nullptr || p.compute != backend) {
+        return false;
+    }
+    if (strstr(src->name, "gate_up_exps") == nullptr && strstr(src->name, "down_exps") == nullptr) {
+        return false; // separate gate and up tensors would share the slot of their kind
+    }
+    const int si = expert_prefetch_slot_of(src, p.single);
+    if (ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(p.buf), dst) > p.slots[si].size) {
+        return false;
+    }
+    dst->buffer = p.buf;
+    dst->data   = (uint8_t *) ggml_backend_buffer_get_base(p.buf) + p.slots[si].offset;
+    LLAMA_LOG_DEBUG("%s: %s -> slot %d\n", __func__, src->name, si);
+    return true;
+}
+
+// a placed copy filled the normal way writes its slot: wait for an upload into it, drop that prefetch,
+// and keep the slot until this split is queued (released at the next copy)
+void llama_context::expert_prefetch_claim(ggml_backend_t backend, ggml_tensor * dst) {
+    auto & p = prefetch;
+    if (!p.place || dst->buffer != p.buf) {
+        return;
+    }
+    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(p.buf);
+    const int si = (const uint8_t *) dst->data == base + p.slots[1].offset && p.slots[1].size > 0 ? 1 : 0;
+    auto & s = p.slots[si];
+    if (s.src != nullptr) {
+        ggml_backend_event_wait(backend, s.uploaded);
+        s.src = nullptr;
+    }
+    expert_prefetch_zero_tail(backend, si, dst);
+    p.inplace_slot = si;
+}
+
+// the matmul kernels read the padding after a quantized tensor (MMQ rows are padded, see ggml_backend_buft_get_alloc_size)
+// and multiply it by zeros; in a slot it holds the bytes of an earlier, larger tensor, which can decode to Inf/NaN.
+// Zero it on the stream that fills the slot.
+void llama_context::expert_prefetch_zero_tail(ggml_backend_t backend, int si, const ggml_tensor * t) {
+    auto & p = prefetch;
+    auto & s = p.slots[si];
+    const size_t n   = ggml_nbytes(t);
+    const size_t end = std::min(ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(p.buf), t), s.size);
+    if (end <= n) {
+        return;
+    }
+    if (s.bytes == nullptr) {
+        s.bytes = ggml_new_tensor_1d(p.ctx, GGML_TYPE_I8, (int64_t) s.size);
+        if (ggml_backend_tensor_alloc(p.buf, s.bytes, (uint8_t *) ggml_backend_buffer_get_base(p.buf) + s.offset) != GGML_STATUS_SUCCESS) {
+            s.bytes = nullptr;
+            return;
+        }
+    }
+    static const std::vector<uint8_t> zeros(64*1024, 0);
+    for (size_t o = n; o < end; o += zeros.size()) {
+        ggml_backend_tensor_set_async(backend, s.bytes, zeros.data(), o, std::min(zeros.size(), end - o));
+    }
+}
+
+// uploads the experts of host tensor next into slot si on the copy stream, after the slot was released
+void llama_context::expert_prefetch_upload(int si, const ggml_tensor * next) {
+    auto & p = prefetch;
+    auto & s = p.slots[si];
+    ggml_tensor * v = expert_prefetch_view(si, next);
+    if (v != nullptr) {
+        if (s.has_released) {
+            ggml_backend_event_wait(p.copy, s.released);
+        }
+        if (!p.skip || !moe_cache) {
+            ggml_backend_tensor_set_async(p.copy, v, next->data, 0, ggml_nbytes(next));
+            s.have.assign(next->ne[2], 1);
+        } else {
+            const int64_t n_exp = next->ne[2];
+            const size_t  esz   = next->nb[2];
+            s.have.assign(n_exp, 0);
+            for (int64_t e = 0; e < n_exp; ) {
+                if (moe_cache->has_expert(next, e)) {
+                    e++;
+                    continue;
+                }
+                int64_t n = 1;
+                while (e + n < n_exp && !moe_cache->has_expert(next, e + n)) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(p.copy, v, (const uint8_t *) next->data + e*esz, e*esz, n*esz);
+                std::fill(s.have.begin() + e, s.have.begin() + e + n, 1);
+                e += n;
+            }
+        }
+        expert_prefetch_zero_tail(p.copy, si, next);
+        ggml_backend_event_record(s.uploaded, p.copy);
+        s.src = next;
+    }
+}
+
+bool llama_context::expert_prefetch_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+    auto & p = prefetch;
+    const size_t pos = p.cur.size();
+    p.cur.push_back(src);
+
+    if (p.inplace) {
+        // a copy dst that read a slot gets its own memory back, the scheduler may fill it the normal way
+        if (auto it = p.redirected.find(dst); it != p.redirected.end()) {
+            if (dst->data == it->second.second) {
+                dst->data = it->second.first;
+            }
+            p.redirected.erase(it);
+        }
+        // the previous split, which reads its slot in place, is queued now: release the slot and fill it again
+        if (p.inplace_slot >= 0) {
+            const int ps = p.inplace_slot;
+            p.inplace_slot = -1;
+            ggml_backend_event_record(p.slots[ps].released, backend);
+            p.slots[ps].has_released = true;
+            if (p.deferred[ps] != nullptr) {
+                const ggml_tensor * next = p.deferred[ps];
+                p.deferred[ps] = nullptr;
+                expert_prefetch_upload(ps, next);
+            }
+        }
+    }
+    if (getenv("LLAMA_EXPERT_PREFETCH_TRACE")) {
+        const ggml_tensor * want = pos < p.order.size() ? p.order[pos] : nullptr;
+        LLAMA_LOG_INFO("prefetch-trace graph=%p n_nodes=%d pos=%zu src=%s(%p) order[pos]=%s(%p) slot0=%p slot1=%p\n", (void *) graph, ggml_graph_n_nodes(graph), pos, src->name, (const void *) src,
+                want ? want->name : "-", (const void *) want, (const void *) p.slots[0].src, (const void *) p.slots[1].src);
+    }
+
+    // large batches only: nearly every expert is selected, so the whole tensor is what gets uploaded anyway
+    bool large = false;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst) {
+            const ggml_tensor * ids = node->src[2];
+            large = ids->ne[0]*ids->ne[1] >= 4*src->ne[2];
+            break;
+        }
+    }
+    if (!large || !expert_prefetch_init(backend) || !ggml_is_contiguous(dst) || ggml_nbytes(dst) != ggml_nbytes(src)) {
+        expert_prefetch_claim(backend, dst);
+        return false;
+    }
+
+    const int si = expert_prefetch_slot_of(src, p.single);
+    auto & s = p.slots[si];
+
+    bool served = false;
+    if (s.src == src) {
+        ggml_tensor * v = expert_prefetch_view(si, src);
+        if (v != nullptr) {
+            ggml_backend_event_wait(backend, s.uploaded);
+            if (p.inplace) {
+                // complete the slot (cached experts, and experts the cache dropped since the prefetch) and read it in place
+                if (p.skip && moe_cache) {
+                    const int64_t n_exp = src->ne[2];
+                    const size_t  esz   = src->nb[2];
+                    for (int64_t e = 0; e < n_exp; ) {
+                        if (e < (int64_t) s.have.size() && s.have[e]) {
+                            e++;
+                            continue;
+                        }
+                        const int64_t n = moe_cache->copy_experts(backend, src, v, e, n_exp - 1);
+                        if (n > 0) {
+                            e += n;
+                            continue;
+                        }
+                        ggml_backend_tensor_set_async(backend, v, (const uint8_t *) src->data + e*esz, e*esz, esz);
+                        p.n_direct++;
+                        e++;
+                    }
+                }
+                p.redirected[dst] = { dst->data, v->data };
+                dst->data = v->data;
+                p.inplace_slot = si; // released at the next copy, after this split's matmul is queued
+            } else {
+                if (!p.skip) {
+                    ggml_backend_tensor_copy_async(backend, backend, v, dst);
+                } else {
+                    expert_prefetch_serve_runs(backend, src, dst, v, s.have);
+                }
+                ggml_backend_event_record(s.released, backend);
+                s.has_released = true;
+            }
+            served = true;
+            p.n_hit++;
+        }
+        s.src = nullptr;
+    }
+    if (!served) {
+        p.n_miss++;
+        expert_prefetch_claim(backend, dst);
+    }
+
+    // prefetch the next tensor of the same kind, as ordered in the previous graph (wrapping to its start)
+    const ggml_tensor * next = nullptr;
+    if (pos < p.order.size() && p.order[pos] == src) {
+        for (size_t k = 1; k <= p.order.size(); k++) {
+            const ggml_tensor * t = p.order[(pos + k) % p.order.size()];
+            if (expert_prefetch_slot_of(t, p.single) == si) {
+                next = t;
+                break;
+            }
+        }
+    }
+    if (next != nullptr) {
+        if (p.inplace && p.inplace_slot == si) {
+            p.deferred[si] = next; // the slot is read in place by this split, upload once it is released
+        } else {
+            expert_prefetch_upload(si, next);
+        }
+    }
+
+    // a miss falls back to the normal upload on the compute stream
+    return served;
 }
 
 llm_graph_cb llama_context::graph_get_cb() const {
@@ -4482,6 +4954,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_margin            =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

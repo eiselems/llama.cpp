@@ -1276,9 +1276,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "GEGLU_ERF",
     "GEGLU_QUICK",
     "SWIGLU_CLAMP",
+    "SITU",
 };
 
-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
+static_assert(GGML_GLU_OP_COUNT == 8, "GGML_GLU_OP_COUNT != 8");
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
 static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
@@ -3135,6 +3136,19 @@ struct ggml_tensor * ggml_geglu_quick_split(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
     return ggml_glu_impl(ctx, a, b, GGML_GLU_OP_GEGLU_QUICK, false);
+}
+
+struct ggml_tensor * ggml_situ(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 beta,
+        float                 lb) {
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, lb);
+
+    return result;
 }
 
 struct ggml_tensor * ggml_swiglu_oai(
@@ -5641,27 +5655,62 @@ bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
     return a->op == GGML_OP_FLASH_ATTN_EXT && ggml_get_op_params_i32(a, 5) != 0;
 }
 
+// the layout of the indexed bias (table [n_head, n_bins, n_query*n_stream]) is checked when it is added
+// (ggml_flash_attn_ext_add_indexed_bias, ggml_flash_attn_ext_add_position_bias); here only that table and index come together
 bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    const struct ggml_tensor * table   = a->src[6];
-    const struct ggml_tensor * indices = a->src[7];
     if (!ggml_flash_attn_ext_has_indexed_bias(a)) {
-        return !table && !indices;
+        return !a->src[6] && !a->src[7];
     }
+    return a->src[6] && a->src[7];
+}
 
-    const struct ggml_tensor * q    = a->src[0];
-    const struct ggml_tensor * k    = a->src[1];
+void ggml_flash_attn_ext_add_position_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table,
+        struct ggml_tensor * positions) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(table && positions);
+    a->src[6] = table;
+    a->src[7] = positions;
+    ggml_set_op_params_i32(a, 5, 1);
+    ggml_set_op_params_i32(a, 6, 1);
+
+    const struct ggml_tensor * q = a->src[0];
     const struct ggml_tensor * mask = a->src[3];
-    const struct ggml_tensor * rows = a->src[5];
-    return q && k && a->src[2] && mask && table && indices &&
-        mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
-        mask->ne[0] == (rows ? rows->ne[0] : k->ne[1]) && mask->ne[1] == q->ne[1] &&
-        mask->ne[2] == 1 && mask->ne[3] == q->ne[3] &&
-        (!rows || (rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows) && ggml_is_matrix(rows) && rows->ne[1] == q->ne[3])) &&
-        table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[0] > 0 && table->ne[1] == q->ne[2] &&
-        (q->ne[1] == 0 || q->ne[3] <= INT64_MAX/q->ne[1]) && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1 &&
-        indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) && ggml_is_matrix(indices) &&
-        indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2];
+    const int64_t n_cols = a->src[5] ? a->src[5]->ne[0] : a->src[1]->ne[1];
+    if (mask) {
+        GGML_ASSERT(mask->ne[0] == n_cols && mask->ne[1] == q->ne[1]);
+        GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+    }
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->nb[0] % sizeof(float) == 0 && table->nb[1] % sizeof(float) == 0 && table->nb[2] % sizeof(float) == 0); // any strides, e.g. a permuted view
+    GGML_ASSERT(table->ne[0] == q->ne[2] && table->ne[1] > 0 && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1);
+    GGML_ASSERT(positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_is_matrix(positions));
+    GGML_ASSERT(positions->ne[0] == n_cols && positions->ne[1] == 2*q->ne[3] && q->ne[1] <= positions->ne[0]);
+}
+
+bool ggml_flash_attn_ext_bias_from_positions(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    return ggml_get_op_params_i32(a, 5) != 0 && ggml_get_op_params_i32(a, 6) != 0;
+}
+
+void ggml_flash_attn_ext_set_mask_from_positions(struct ggml_tensor * a) {
+    GGML_ASSERT(ggml_flash_attn_ext_bias_from_positions(a));
+    GGML_ASSERT(a->src[3] == NULL && "the mask comes from the positions");
+    ggml_set_op_params_i32(a, 7, 1);
+}
+
+void ggml_flash_attn_ext_add_bias_sinks(struct ggml_tensor * a, struct ggml_tensor * sinks) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6]);
+    const struct ggml_tensor * q = a->src[0];
+    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[0] == 1 && sinks->ne[1] == q->ne[2] && sinks->ne[2] == q->ne[1]*q->ne[3] && sinks->ne[3] == 1);
+    GGML_ASSERT(sinks->nb[1] % sizeof(float) == 0 && sinks->nb[2] % sizeof(float) == 0);
+    a->src[8] = sinks;
+}
+
+bool ggml_flash_attn_ext_mask_from_positions(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    return ggml_get_op_params_i32(a, 7) != 0;
 }
 
 void ggml_flash_attn_ext_add_indexed_bias(
@@ -5669,10 +5718,23 @@ void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * table,
         struct ggml_tensor * indices) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT((table == NULL) == (indices == NULL));
     a->src[6] = table;
     a->src[7] = indices;
     ggml_set_op_params_i32(a, 5, table != NULL);
-    GGML_ASSERT(ggml_validate_flash_attn_ext_indexed_bias(a));
+    ggml_set_op_params_i32(a, 6, 0);
+    if (!table) {
+        return;
+    }
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * mask = a->src[3];
+    GGML_ASSERT(mask && mask->ne[0] == (a->src[5] ? a->src[5]->ne[0] : a->src[1]->ne[1]) && mask->ne[1] == q->ne[1]);
+    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->nb[0] % sizeof(float) == 0 && table->nb[1] % sizeof(float) == 0 && table->nb[2] % sizeof(float) == 0); // any strides, e.g. a permuted view
+    GGML_ASSERT(table->ne[0] == q->ne[2] && table->ne[1] > 0 && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1);
+    GGML_ASSERT(indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) && ggml_is_matrix(indices));
+    GGML_ASSERT(indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2]);
 }
 
 // ggml_flash_attn_back
