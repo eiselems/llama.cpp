@@ -9,8 +9,20 @@ checks are recorded. Full experiment log and status: [PLAN.md](PLAN.md); ceiling
 
 ## M1: merged with upstream master 918fe468d (2026-11-29, branch `inkling-2-perf-merge`, S41, 3 interleaved rounds)
 
+**After a reboot (clean VRAM, 784 MiB desktop): 50.23 t/s decode**, 3 rounds interleaved with the perf branch:
+
+| S41, mean of 3, after reboot | perf branch | **merge** | |
+|---|---:|---:|---:|
+| decode | 49.51 | **50.23** | +1.5 % |
+| prefill 958 / 4,724 tok | 1,131 / 1,545 | 1,123 / 1,547 | -0.8 / +0.1 % (noise) |
+| prefill 25.7k tok | 1,672 | 1,676 | +0.2 % |
+| decode after 25.7k | 43.36 | 44.10 | +1.7 % |
+
+Every merge run (50.14-50.27) decoded faster than every perf branch run (49.36-49.61); gate PASS, needles 3/3. In the
+chart M1 is a little below S41 (50.4): that S41 row is from another session; side by side the merge is 1.5 % ahead.
+
 `inkling-2-perf-improvement` merged into upstream master (218 new commits since cbb1c1c50). S41 unchanged, same file
-(bartowski IQ4_XS), same session, perf branch / merge interleaved:
+(bartowski IQ4_XS), first measured before the reboot (same session, perf branch / merge interleaved):
 
 | S41, mean of 3 | perf branch | **merge** | |
 |---|---:|---:|---:|
