@@ -96,13 +96,17 @@ def panel(y0, title, keys, names, unit_note):
         xd = xs[idx[0]] - plot_w/n/2
         out.append(f'<line class="base" x1="{xd:.1f}" x2="{xd:.1f}" y1="{y0 - 4}" y2="{y0 + PANEL_H}" stroke-dasharray="4 4"/>')
         out.append(f'<text class="ptitle" x="{xd + 6:.1f}" y="{y0 + 12}" style="font-size:12px">{html.escape(c)} context</text>')
-    # markers (e.g. model switches): dashed line before the row, label at the top of the panel
+    # markers (e.g. model switches): dashed line before the row, label at the top of the panel, ending at the line;
+    # a label that would run into the previous marker's line or label goes one text line lower
+    prev_xm, level = None, 0
     for i, r in enumerate(rows):
         m = (r.get('marker') or '').strip()
         if m:
             xm = xs[i] - plot_w/n/2
+            level = level + 1 if prev_xm is not None and xm - 4 - 6.5*len(m) < prev_xm + 4 else 0
+            prev_xm = xm
             out.append(f'<line class="mark" x1="{xm:.1f}" x2="{xm:.1f}" y1="{y0 - 4}" y2="{y0 + PANEL_H}"/>')
-            out.append(f'<text class="marktext" x="{xm - 4:.1f}" y="{y0 + 12}" text-anchor="end">{html.escape(m)}</text>')
+            out.append(f'<text class="marktext" x="{xm - 4:.1f}" y="{y0 + 12 + 15*level}" text-anchor="end">{html.escape(m)}</text>')
     for si, (k, name) in enumerate(zip(keys, names), start=1):
         for c, idx in segs:
             pts = [(xs[i], y(f(rows[i][k]))) for i in idx if f(rows[i][k]) is not None]
