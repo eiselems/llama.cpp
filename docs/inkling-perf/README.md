@@ -7,6 +7,37 @@ greedy correctness gate, long-context needle check, control/candidate/control in
 checks are recorded. Full experiment log and status: [PLAN.md](PLAN.md); ceilings: [THEORY.md](THEORY.md), re-measured on S32 in
 [THEORY-v2.md](THEORY-v2.md).
 
+## M1: merged with upstream master 918fe468d (2026-11-29, branch `inkling-2-perf-merge`, S41, 3 interleaved rounds)
+
+`inkling-2-perf-improvement` merged into upstream master (218 new commits since cbb1c1c50). S41 unchanged, same file
+(bartowski IQ4_XS), same session, perf branch / merge interleaved:
+
+| S41, mean of 3 | perf branch | **merge** | |
+|---|---:|---:|---:|
+| decode | 48.51 | **49.33** | +1.7 % |
+| prefill 958 / 4,724 tok | 1,090 / 1,533 | 1,098 / 1,539 | +0.7 / +0.4 % |
+| prefill 25.7k tok | 1,685 | 1,689 | +0.3 % |
+| decode after 25.7k | 42.58 | 43.00 | +1.0 % |
+
+Gate PASS and needles 3/3 in all runs; every merge run decoded faster than every perf branch run. wikitext-2 PPL
+(c 4096, 4 chunks, S41 env) 5.8580 vs 5.8626, same tokens (upstream numerics). This session ran ~2 % slow (a stuck
+test process held 184 MiB of VRAM, so a smaller auto MoE cache): the perf branch did 49.4 in the morning, so the merge
+should reach ~50 after a reboot.
+
+What it keeps and takes (details in the merge commit):
+- **Kept:** the whole flash attention stack (bias layout `[n_head, n_bins, n_query]`), the Inkling 2 fusions (upstream's
+  #33060 saves 1.9 ms/token on its graph, ours 4.5 ms/token on ours: +5.7 % vs +18 % decode), the async upload of CPU
+  results, store-once dedup, the per-pass weight views of inkling2_loop (upstream's full expert copy, #32807, needs
+  7.5 GiB of compute buffer with `-cmoe` and does not fit 8 GB).
+- **Taken:** upstream's fused top-k weight norm (#32943, replaces the opt-in K8: 143 vs 412 ms GPU in a decode
+  profile), async user inputs (#30685), FP8 / NVFP4 expert scales in the MoE cache, DSpark, the fully masked FA row fix.
+- **The one fix the merge needed:** #30139 reads recurrent states in place from the cache; the short conv history then
+  overlaps the state store and CONV_STATE / CONV_DYN stopped fusing (-1.8 % decode). Inkling 2 reads it gathered
+  (`build_rs(..., gathered = true)`).
+- Not taken, so to port by hand: upstream's FA loader refactor (#32901), its indexed bias port (#33063) and the ncols2
+  selection (#32626). Cherry-picks tested on the perf branch first, no gain: device type cache (#33142, +0.2 %, noise
+  with CUDA 13.4), mix() operand order (#32855, our MIX fusion replaces that chain).
+
 ## S41: winner = S39 (padding fix) on bartowski IQ4_XS (2026-11-28, 32k, bench.py --long 32768, guarded, 2 rounds)
 
 **New best at 32k: S41** (`scripts/inkling/serve.sh start S41`, default of `~/startInkling@32k.sh` and the 64k / 130k
