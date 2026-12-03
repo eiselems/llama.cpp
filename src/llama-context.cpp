@@ -606,6 +606,11 @@ llama_context::llama_context(
         sched_reserve();
 
         if (moe_cache_auto && !model.no_alloc()) {
+            moe_cache_auto_mode = true;
+            // LLAMA_KV_LAZY: map the first chunk of KV cells before the cache takes the free memory
+            if (memory && !memory->lazy_reserve(1)) {
+                LLAMA_LOG_WARN("%s: could not map the first KV cells\n", __func__);
+            }
             moe_cache_resize_auto();
         }
 
@@ -843,7 +848,12 @@ void llama_context::moe_cache_resize_auto() {
     LLAMA_LOG_INFO("%s: MoE cache auto size: %zu MiB = %zu MiB free incl. the placeholder - %zu MiB margin\n", __func__,
             size/(1024*1024), avail/(1024*1024), margin/(1024*1024));
 
-    moe_cache.reset(); // free the placeholder before allocating the cache
+    moe_cache_rebuild(size);
+}
+
+void llama_context::moe_cache_rebuild(size_t size) {
+    synchronize();
+    moe_cache.reset(); // free the old cache before allocating the new one
     cparams.moe_cache_size = size;
     if (size > 0) {
         moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share);
@@ -854,6 +864,70 @@ void llama_context::moe_cache_resize_auto() {
     // the graph reads the new cache
     sched_need_reserve = true;
     sched_reserve();
+}
+
+bool llama_context::lazy_kv_prepare(uint32_t n_tokens) {
+    if (!memory) {
+        return true;
+    }
+    const size_t MiB = 1024*1024;
+    auto dev_free = [&]() -> size_t {
+        size_t f = SIZE_MAX;
+        if (moe_cache) {
+            for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                if (dev && !ggml_backend_buft_is_host(buft)) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    f = std::min(f, fr);
+                }
+            }
+        }
+        return f;
+    };
+
+    // a much shorter context than before (new conversation): give the unused cells back to the MoE cache
+    const size_t need0 = memory->lazy_need(n_tokens);
+    if (need0 == 0 && moe_cache && moe_cache_auto_mode) {
+        synchronize();
+        const size_t freed = memory->lazy_trim_to(n_tokens, 4);
+        if (freed >= 512*MiB) {
+            LLAMA_LOG_INFO("%s: %zu MiB of KV cells unmapped, growing the MoE cache\n", __func__, freed/MiB);
+            moe_cache_resize_auto();
+        }
+        return true;
+    }
+    if (need0 == 0) {
+        return true;
+    }
+
+    const size_t margin = cparams.moe_cache_margin;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const size_t need = memory->lazy_need(n_tokens);
+        if (need == 0) {
+            return true;
+        }
+        const size_t fr = dev_free();
+        if (moe_cache && fr != SIZE_MAX && fr < need + margin) {
+            // shrink by twice the shortfall so that the next chunk usually finds room without another rebuild
+            const size_t delta = GGML_PAD(2*(need + margin - fr), 64*MiB);
+            const size_t size  = cparams.moe_cache_size > delta ? cparams.moe_cache_size - delta : 0;
+            LLAMA_LOG_INFO("%s: KV needs %zu MiB, %zu MiB free: MoE cache %zu -> %zu MiB\n", __func__,
+                    need/MiB, fr/MiB, cparams.moe_cache_size/MiB, size/MiB);
+            moe_cache_rebuild(size);
+        }
+        if (memory->lazy_reserve(n_tokens)) {
+            return true;
+        }
+        if (!moe_cache || cparams.moe_cache_size == 0) {
+            break;
+        }
+        const size_t size = cparams.moe_cache_size > 2*need ? cparams.moe_cache_size - 2*need : 0;
+        LLAMA_LOG_WARN("%s: mapping %zu MiB of KV cells failed: MoE cache %zu -> %zu MiB\n", __func__, need/MiB, cparams.moe_cache_size/MiB, size/MiB);
+        moe_cache_rebuild(size);
+    }
+    LLAMA_LOG_ERROR("%s: out of device memory for the KV cells of %u tokens\n", __func__, n_tokens);
+    return false;
 }
 
 void llama_context::sched_reserve() {
@@ -2316,6 +2390,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    if (!lazy_kv_prepare(n_tokens_all)) {
+        return -2;
+    }
 
     if (output_all) {
         // require that all tokens are output

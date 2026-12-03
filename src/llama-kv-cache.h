@@ -157,6 +157,10 @@ public:
     // llama_kv_cache specific API
     //
 
+    size_t lazy_need(uint32_t n_tokens) const override;
+    bool   lazy_reserve(uint32_t n_tokens) override;
+    size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) override;
+
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
@@ -348,6 +352,16 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // LLAMA_KV_LAZY: buffers mapped on demand, in chunks of lazy_chunk cells; lazy_cells cells of each stream are mapped
+    bool     lazy = false;
+    uint32_t lazy_chunk = 32768;
+    uint32_t lazy_cells = 0;
+    bool   (*lazy_map_fn)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    size_t (*lazy_unmap_fn)(ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    uint32_t lazy_target(uint32_t n_tokens) const;
+    size_t   lazy_bytes_per_cell() const;
+    bool     lazy_map_cells(uint32_t n_cells);
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
