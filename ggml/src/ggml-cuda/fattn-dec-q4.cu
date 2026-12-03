@@ -41,8 +41,35 @@ static __device__ __forceinline__ void dec_q4_load(const block_q4_0 * row, const
     }
 }
 
-template <int gqa>
-__launch_bounds__(DEC_Q4_NWARPS*WARP_SIZE, 1)
+// raw 8 bytes + scale of the 16 dims of lane l, see dec_q4_load; dequantized later so that the load of the next cell
+// can be in flight while the current cell is computed
+struct dec_q4_raw {
+    uint32_t lo, hi;
+    float d;
+};
+
+static __device__ __forceinline__ dec_q4_raw dec_q4_load_raw(const block_q4_0 * row, const int l) {
+    const block_q4_0 * b = row + l/2;
+    const uint16_t * q16 = (const uint16_t *) (b->qs + 8*(l % 2));
+    dec_q4_raw r;
+    r.lo = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+    r.hi = (uint32_t) q16[2] | ((uint32_t) q16[3] << 16);
+    r.d  = __half2float(b->d);
+    return r;
+}
+
+static __device__ __forceinline__ void dec_q4_dequant(const dec_q4_raw & r, float v[16]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int byte = ((i < 4 ? r.lo : r.hi) >> (8*(i % 4))) & 0xFF;
+        v[i]     = r.d*float((byte & 0x0F) - 8);
+        v[i + 8] = r.d*float((byte >>   4) - 8);
+    }
+}
+
+// pipe: 3 blocks per SM (more registers spill), the loads of the next cell hide the latency of the current one
+template <int gqa, bool pipe>
+__launch_bounds__(DEC_Q4_NWARPS*WARP_SIZE, pipe ? 3 : 1)
 static __global__ void fattn_dec_q4_partial(
         const float * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V, const half * __restrict__ mask,
         const float * __restrict__ table, const int32_t * __restrict__ positions,
@@ -87,13 +114,9 @@ static __global__ void fattn_dec_q4_partial(
 
     const int c_begin = split*cells_per_block;
     const int c_end   = min(n_kv, c_begin + cells_per_block);
-    for (int c = c_begin + group; c < c_end; c += DEC_Q4_GROUPS) {
-        const float m = __half2float(mask[c]);
-        if (isinf(m) && m < 0.0f) {
-            continue; // the whole group of 8 lanes takes the same branch
-        }
-        float k[16];
-        dec_q4_load((const block_q4_0 *) (K + c*k_nb1 + hkv*k_nb2), l, k);
+    const int32_t extent = n_bins - 1;
+    // one cell: logits of the Q heads, bias, online softmax update
+    auto step = [&](const float m, const int32_t pc, const float (&k)[16], const float (&v)[16]) {
         float logit[gqa];
 #pragma unroll
         for (int g = 0; g < gqa; ++g) {
@@ -108,13 +131,8 @@ static __global__ void fattn_dec_q4_partial(
             }
             logit[g] = s;
         }
-        // bias bin from the positions, as fattn_bias_bin
-        const int32_t pc = positions[c];
         const int64_t dpos = (int64_t) pq - pc;
-        const int extent = n_bins - 1;
         const int bin = pc >= 0 && dpos >= 0 && dpos < extent ? (int) dpos : extent;
-        float v[16];
-        dec_q4_load((const block_q4_0 *) (V + c*v_nb1 + hkv*v_nb2), l, v);
 #pragma unroll
         for (int g = 0; g < gqa; ++g) {
             float t = table[bin*t_s_bin + (hkv*gqa + g)*t_s_head];
@@ -132,6 +150,49 @@ static __global__ void fattn_dec_q4_partial(
                 acc[g][i] = fmaf(p, v[i], acc[g][i]*a);
             }
             M[g] = Mn;
+        }
+    };
+    if constexpr (pipe) {
+        // the loads of cell c + DEC_Q4_GROUPS are issued before cell c is computed
+        int c = c_begin + group;
+        float nm = 0.0f;
+        int32_t npc = -1;
+        dec_q4_raw nk = {}, nv = {};
+        if (c < c_end) {
+            nm  = __half2float(mask[c]);
+            npc = positions[c];
+            nk  = dec_q4_load_raw((const block_q4_0 *) (K + c*k_nb1 + hkv*k_nb2), l);
+            nv  = dec_q4_load_raw((const block_q4_0 *) (V + c*v_nb1 + hkv*v_nb2), l);
+        }
+        for (; c < c_end; c += DEC_Q4_GROUPS) {
+            const float m = nm;
+            const int32_t pc = npc;
+            const dec_q4_raw rk = nk, rv = nv;
+            const int cn = c + DEC_Q4_GROUPS;
+            if (cn < c_end) {
+                nm  = __half2float(mask[cn]);
+                npc = positions[cn];
+                nk  = dec_q4_load_raw((const block_q4_0 *) (K + cn*k_nb1 + hkv*k_nb2), l);
+                nv  = dec_q4_load_raw((const block_q4_0 *) (V + cn*v_nb1 + hkv*v_nb2), l);
+            }
+            if (isinf(m) && m < 0.0f) {
+                continue; // the whole group of 8 lanes takes the same branch
+            }
+            float k[16], v[16];
+            dec_q4_dequant(rk, k);
+            dec_q4_dequant(rv, v);
+            step(m, pc, k, v);
+        }
+    } else {
+        for (int c = c_begin + group; c < c_end; c += DEC_Q4_GROUPS) {
+            const float m = __half2float(mask[c]);
+            if (isinf(m) && m < 0.0f) {
+                continue; // the whole group of 8 lanes takes the same branch
+            }
+            float k[16], v[16];
+            dec_q4_load((const block_q4_0 *) (K + c*k_nb1 + hkv*k_nb2), l, k);
+            dec_q4_load((const block_q4_0 *) (V + c*v_nb1 + hkv*v_nb2), l, v);
+            step(m, positions[c], k, v);
         }
     }
 
@@ -252,8 +313,13 @@ void ggml_cuda_fattn_dec_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int n_kv   = (int) K->ne[1];
     const int n_hkv  = (int) K->ne[2];
     const int gqa    = (int) (Q->ne[2] / n_hkv);
-    const int target = 4*ggml_cuda_info().devices[ctx.device].nsm; // blocks
-    int n_split = std::max(1, std::min((target + n_hkv - 1)/n_hkv, (n_kv + 63)/64));
+    // GGML_CUDA_FATTN_DEC_Q4_BPS: blocks per SM (default 4); GGML_CUDA_FATTN_DEC_Q4_PIPE=1: loads one cell ahead
+    static const int bps  = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_BPS"); return e && atoi(e) > 0 ? atoi(e) : 4; }();
+    static const bool pipe = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_PIPE"); return e && atoi(e) != 0; }();
+    const int target = bps*ggml_cuda_info().devices[ctx.device].nsm; // blocks
+    // GGML_CUDA_FATTN_DEC_Q4_MINC: fewest cells per block (default 64)
+    static const int minc = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_MINC"); return e && atoi(e) > 0 ? atoi(e) : 64; }();
+    int n_split = std::max(1, std::min((target + n_hkv - 1)/n_hkv, (n_kv + minc - 1)/minc));
     const int cells_per_block = (n_kv + n_split - 1)/n_split;
     n_split = (n_kv + cells_per_block - 1)/cells_per_block;
 
@@ -263,12 +329,13 @@ void ggml_cuda_fattn_dec_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     cudaStream_t stream = ctx.stream();
     const dim3 grid(n_split, n_hkv, 1);
     const dim3 block(DEC_Q4_NWARPS*WARP_SIZE, 1, 1);
-#define DEC_Q4_LAUNCH(G) fattn_dec_q4_partial<G><<<grid, block, 0, stream>>>( \
+#define DEC_Q4_LAUNCH(G) if (pipe) DEC_Q4_LAUNCH_P(G, true) else DEC_Q4_LAUNCH_P(G, false)
+#define DEC_Q4_LAUNCH_P(G, P) fattn_dec_q4_partial<G, P><<<grid, block, 0, stream>>>( \
         (const float *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, \
         (const float *) table->data, (const int32_t *) pos->data, part_acc.ptr, part_meta.ptr, \
         n_kv, cells_per_block, scale, Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2], \
         table->nb[0]/(int64_t) sizeof(float), table->nb[1]/(int64_t) sizeof(float), (int) table->ne[1], (int) pos->ne[0], \
-        bias_sinks ? (const float *) bias_sinks->data : nullptr, bias_sinks ? bias_sinks->nb[1]/(int64_t) sizeof(float) : 0)
+        bias_sinks ? (const float *) bias_sinks->data : nullptr, bias_sinks ? bias_sinks->nb[1]/(int64_t) sizeof(float) : 0);
     switch (gqa) {
         case 1: DEC_Q4_LAUNCH(1); break;
         case 2: DEC_Q4_LAUNCH(2); break;
@@ -277,6 +344,7 @@ void ggml_cuda_fattn_dec_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         default: GGML_ABORT("fatal error");
     }
 #undef DEC_Q4_LAUNCH
+#undef DEC_Q4_LAUNCH_P
     CUDA_CHECK(cudaGetLastError());
 
     fattn_dec_q4_combine<<<(int) Q->ne[2], DEC_Q4_D, 0, stream>>>(part_acc.ptr, part_meta.ptr,
