@@ -285,3 +285,15 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
 }
+
+size_t llama_memory_hybrid_iswa::lazy_need(uint32_t n_tokens) const {
+    return mem_attn->lazy_need(n_tokens);
+}
+
+bool llama_memory_hybrid_iswa::lazy_reserve(uint32_t n_tokens) {
+    return mem_attn->lazy_reserve(n_tokens);
+}
+
+size_t llama_memory_hybrid_iswa::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
+    return mem_attn->lazy_trim_to(n_tokens, min_chunks);
+}

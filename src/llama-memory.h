@@ -150,6 +150,14 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // LLAMA_KV_LAZY: device memory of the KV cells is mapped on demand
+    // bytes that lazy_reserve(n_tokens) would map (0: nothing to map), and the mapping itself (false: out of device memory)
+    virtual size_t lazy_need(uint32_t n_tokens) const { (void) n_tokens; return 0; }
+    virtual bool   lazy_reserve(uint32_t n_tokens)    { (void) n_tokens; return true; }
+    // unmaps the device memory of the cells beyond those the next n_tokens can use, if that is at least min_chunks chunks;
+    // returns the bytes freed; the device must be idle
+    virtual size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) { (void) n_tokens; (void) min_chunks; return 0; }
+
     //
     // state write/read
     //

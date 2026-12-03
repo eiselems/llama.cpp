@@ -1022,10 +1022,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// lazy buffer: reserved virtual address space, device memory mapped in granules on demand (see ggml_backend_cuda_lazy_buffer_map)
+struct ggml_cuda_lazy_vm {
+    CUdeviceptr base = 0;
+    size_t size = 0;
+    size_t gran = 0;
+    int physical_device = 0;
+    std::vector<uint8_t> mapped; // per granule
+    size_t n_mapped = 0;         // granules
+};
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    ggml_cuda_lazy_vm * lazy = nullptr;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1033,9 +1044,72 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (lazy) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (size_t i = 0; i < lazy->mapped.size(); ++i) {
+                if (lazy->mapped[i]) {
+                    CU_CHECK(cuMemUnmap(lazy->base + i*lazy->gran, lazy->gran));
+                }
+            }
+            CU_CHECK(cuMemAddressFree(lazy->base, lazy->size));
+            delete lazy;
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
+
+#if defined(GGML_USE_VMM)
+// maps the granules of [offset, offset + size) that are not mapped yet and zeroes them; false if the device is out of memory
+static bool ggml_cuda_lazy_map(ggml_backend_cuda_buffer_context * ctx, size_t offset, size_t size) {
+    ggml_cuda_lazy_vm * vm = ctx->lazy;
+    if (size == 0) {
+        return true;
+    }
+    GGML_ASSERT(offset + size <= vm->size);
+    const size_t g0 = offset/vm->gran;
+    const size_t g1 = (offset + size + vm->gran - 1)/vm->gran;
+    ggml_cuda_set_device(ctx->device);
+    for (size_t g = g0; g < g1; ++g) {
+        if (vm->mapped[g]) {
+            continue;
+        }
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = vm->physical_device;
+        CUmemGenericAllocationHandle handle;
+        CUresult err = cuMemCreate(&handle, vm->gran, &prop, 0);
+        if (err == CUDA_ERROR_OUT_OF_MEMORY) {
+            return false;
+        }
+        CU_CHECK(err);
+        const CUdeviceptr ptr = vm->base + g*vm->gran;
+        CU_CHECK(cuMemMap(ptr, vm->gran, 0, handle, 0));
+        CU_CHECK(cuMemRelease(handle));
+        CUmemAccessDesc access = {};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = vm->physical_device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU_CHECK(cuMemSetAccess(ptr, vm->gran, &access, 1));
+        CUDA_CHECK(cudaMemset((void *) ptr, 0, vm->gran)); // masked cells must not hold NaNs
+        vm->mapped[g] = 1;
+        vm->n_mapped++;
+    }
+    return true;
+}
+
+static void ggml_cuda_lazy_map_or_abort(ggml_backend_cuda_buffer_context * ctx, const void * ptr, size_t size) {
+    if (ctx->lazy && !ggml_cuda_lazy_map(ctx, (size_t) ((const char *) ptr - (const char *) ctx->dev_ptr), size)) {
+        GGML_ABORT("%s: out of device memory while mapping %zu bytes of a lazy buffer", __func__, size);
+    }
+}
+#else
+static void ggml_cuda_lazy_map_or_abort(ggml_backend_cuda_buffer_context *, const void *, size_t) {}
+#endif
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1065,6 +1139,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
 
         if (padded_size > original_size) {
+            ggml_cuda_lazy_map_or_abort(ctx, (char *)tensor->data + original_size, padded_size - original_size);
             ggml_cuda_set_device(ctx->device);
             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1076,6 +1151,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, size);
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1084,6 +1160,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, size);
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1101,6 +1178,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    if (n_copies > 0) {
+        ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, (n_copies - 1)*stride_tensor + size);
+    }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1120,6 +1200,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    for (size_t i = 0; ctx->lazy && i < n_tensors; i++) {
+        ggml_cuda_lazy_map_or_abort(ctx, (char *) tensors[i]->data + offsets[i], sizes[i]);
+    }
     ggml_cuda_set_device(ctx->device);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -1244,6 +1327,17 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_VMM)
+    if (ctx->lazy) { // only the mapped granules
+        for (size_t g = 0; g < ctx->lazy->mapped.size(); ++g) {
+            if (ctx->lazy->mapped[g]) {
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + g*ctx->lazy->gran, value, ctx->lazy->gran, cudaStreamPerThread));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1360,6 +1454,118 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// lazy CUDA buffer type: same interface as the CUDA buffer type (the backend uses its tensors like any CUDA tensor), but
+// allocations only reserve virtual address space; device memory is mapped with ggml_backend_cuda_lazy_buffer_map, or
+// implicitly by memset/set_tensor
+#if defined(GGML_USE_VMM)
+static ggml_backend_buffer_t ggml_backend_cuda_lazy_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+    const int device = buft_ctx->device;
+    ggml_cuda_set_device(device);
+    auto * vm = new ggml_cuda_lazy_vm;
+    vm->gran = ggml_cuda_info().devices[device].vmm_granularity;
+    vm->physical_device = ggml_cuda_get_physical_device(device);
+    vm->size = GGML_PAD(std::max<size_t>(size, 1), vm->gran);
+    CUresult err = cuMemAddressReserve(&vm->base, vm->size, 0, 0, 0);
+    if (err != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of virtual memory failed\n", __func__, vm->size/1024.0/1024.0);
+        delete vm;
+        return nullptr;
+    }
+    vm->mapped.assign(vm->size/vm->gran, 0);
+    auto * ctx = new ggml_backend_cuda_buffer_context(device, (void *) vm->base);
+    ctx->lazy = vm;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+#endif
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_lazy_buffer_type(ggml_backend_buffer_type_t buft) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    if (!ggml_cuda_info().devices[device].vmm) {
+        return nullptr;
+    }
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES];
+    static bool init[GGML_CUDA_MAX_DEVICES] = {};
+    if (!init[device]) {
+        types[device] = *buft;
+        types[device].iface.alloc_buffer = ggml_backend_cuda_lazy_buffer_type_alloc_buffer;
+        types[device].context = new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device)};
+        init[device] = true;
+    }
+    return &types[device];
+#else
+    GGML_UNUSED(buft);
+    return nullptr;
+#endif
+}
+
+// maps [offset, offset + size) of a lazy buffer, false if out of device memory (or not a lazy buffer)
+static bool ggml_backend_cuda_lazy_buffer_map(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    return ctx->lazy && ggml_cuda_lazy_map(ctx, offset, size);
+#else
+    GGML_UNUSED_VARS(buffer, offset, size);
+    return false;
+#endif
+}
+
+// unmaps the granules that lie entirely in [offset, offset + size); the caller makes sure the device does not use them
+// returns the bytes unmapped
+static size_t ggml_backend_cuda_lazy_buffer_unmap(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return 0;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_lazy_vm * vm = ctx->lazy;
+    if (!vm || size == 0) {
+        return 0;
+    }
+    const size_t g0 = (offset + vm->gran - 1)/vm->gran;
+    const size_t g1 = std::min(vm->mapped.size(), (offset + size)/vm->gran);
+    size_t n = 0;
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (size_t g = g0; g < g1; ++g) {
+        if (vm->mapped[g]) {
+            CU_CHECK(cuMemUnmap(vm->base + g*vm->gran, vm->gran));
+            vm->mapped[g] = 0;
+            vm->n_mapped--;
+            n++;
+        }
+    }
+    return n*vm->gran;
+#else
+    GGML_UNUSED_VARS(buffer, offset, size);
+    return 0;
+#endif
+}
+
+// bytes mapped in a lazy buffer, SIZE_MAX if it is not a lazy buffer
+static size_t ggml_backend_cuda_lazy_buffer_mapped(ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM)
+    if (ggml_backend_buffer_is_cuda(buffer)) {
+        auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+        if (ctx->lazy) {
+            return ctx->lazy->n_mapped*ctx->lazy->gran;
+        }
+    }
+#else
+    GGML_UNUSED(buffer);
+#endif
+    return SIZE_MAX;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -5024,6 +5230,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_map") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_map;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_unmap") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_unmap;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_mapped") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_mapped;
     }
     return nullptr;
 }
