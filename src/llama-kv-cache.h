@@ -354,7 +354,7 @@ private:
 
     // LLAMA_KV_LAZY: buffers mapped on demand, in chunks of lazy_chunk cells; lazy_cells cells of each stream are mapped
     bool     lazy = false;
-    uint32_t lazy_chunk = 32768;
+    uint32_t lazy_chunk = 16384;
     uint32_t lazy_cells = 0;
     bool   (*lazy_map_fn)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
     size_t (*lazy_unmap_fn)(ggml_backend_buffer_t, size_t, size_t) = nullptr;

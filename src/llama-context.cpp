@@ -925,8 +925,7 @@ bool llama_context::lazy_kv_prepare(uint32_t n_tokens) {
         }
         const size_t fr = dev_free();
         if (moe_cache && fr != SIZE_MAX && fr < need + margin) {
-            // shrink by twice the shortfall so that the next chunk usually finds room without another rebuild
-            const size_t delta = GGML_PAD(2*(need + margin - fr), 64*MiB);
+            const size_t delta = GGML_PAD(need + margin - fr, 64*MiB);
             const size_t size  = cparams.moe_cache_size > delta ? cparams.moe_cache_size - delta : 0;
             LLAMA_LOG_INFO("%s: KV needs %zu MiB, %zu MiB free: MoE cache %zu -> %zu MiB\n", __func__,
                     need/MiB, fr/MiB, cparams.moe_cache_size/MiB, size/MiB);
