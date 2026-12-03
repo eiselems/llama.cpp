@@ -4,7 +4,6 @@
 // Run with GGML_CUDA_FATTN_DEC_Q4=1 (and the other GGML_CUDA_FATTN_* settings of the launcher) to time that kernel.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include "ggml.h"
 
 #include <chrono>
