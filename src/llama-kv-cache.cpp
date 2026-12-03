@@ -1296,7 +1296,7 @@ size_t llama_kv_cache::lazy_need(uint32_t n_tokens) const {
         return 0;
     }
     const uint32_t t = lazy_target(n_tokens);
-    return t > lazy_cells ? (t - lazy_cells)*lazy_bytes_per_cell() + 2*layers.size()*v_cells.size()*(2u << 20) : 0;
+    return t > lazy_cells ? (t - lazy_cells)*lazy_bytes_per_cell() + 2*layers.size()*v_cells.size()*(1u << 20) : 0;
 }
 
 bool llama_kv_cache::lazy_reserve(uint32_t n_tokens) {
