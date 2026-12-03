@@ -313,13 +313,15 @@ void ggml_cuda_fattn_dec_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int n_kv   = (int) K->ne[1];
     const int n_hkv  = (int) K->ne[2];
     const int gqa    = (int) (Q->ne[2] / n_hkv);
-    // GGML_CUDA_FATTN_DEC_Q4_BPS: blocks per SM (default 4); GGML_CUDA_FATTN_DEC_Q4_PIPE=1: loads one cell ahead
+    // GGML_CUDA_FATTN_DEC_Q4_BPS: blocks per SM with the pipelined kernel (default 4)
     static const int bps  = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_BPS"); return e && atoi(e) > 0 ? atoi(e) : 4; }();
-    static const bool pipe = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_PIPE"); return e && atoi(e) != 0; }();
-    const int target = bps*ggml_cuda_info().devices[ctx.device].nsm; // blocks
+    // GGML_CUDA_FATTN_DEC_Q4_PIPE=N: from N K/V cells on (short contexts are faster with the old kernel)
+    static const int pipe_min = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_PIPE"); return e ? atoi(e) : 0; }();
+    const bool pipe = pipe_min > 0 && n_kv >= pipe_min;
+    const int target = (pipe ? bps : 4)*ggml_cuda_info().devices[ctx.device].nsm; // blocks
     // GGML_CUDA_FATTN_DEC_Q4_MINC: fewest cells per block (default 64)
     static const int minc = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4_MINC"); return e && atoi(e) > 0 ? atoi(e) : 64; }();
-    int n_split = std::max(1, std::min((target + n_hkv - 1)/n_hkv, (n_kv + minc - 1)/minc));
+    int n_split = std::max(1, std::min((target + n_hkv - 1)/n_hkv, (n_kv + (pipe ? minc : 64) - 1)/(pipe ? minc : 64)));
     const int cells_per_block = (n_kv + n_split - 1)/n_split;
     n_split = (n_kv + cells_per_block - 1)/cells_per_block;
 
