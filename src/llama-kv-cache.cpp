@@ -1282,7 +1282,11 @@ uint32_t llama_kv_cache::lazy_target(uint32_t n_tokens) const {
     for (uint32_t s = 0; s < v_cells.size(); ++s) {
         t = std::max(t, std::max(v_cells[s].used_max_p1(), v_heads[s]) + n_tokens);
     }
-    return std::min<uint32_t>(GGML_PAD(std::max<uint32_t>(t, 1), lazy_chunk), v_cells.empty() ? 0 : v_cells[0].size());
+    t = GGML_PAD(std::max<uint32_t>(t, 1), lazy_chunk);
+    if (t > lazy_cells && lazy_cells > 0) {
+        t += lazy_chunk; // map one chunk ahead, so that the decode after a prompt does not have to map (and shrink the MoE cache)
+    }
+    return std::min<uint32_t>(t, v_cells.empty() ? 0 : v_cells[0].size());
 }
 
 size_t llama_kv_cache::lazy_bytes_per_cell() const {
