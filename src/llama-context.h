@@ -61,7 +61,13 @@ struct llama_context {
     // --moe-cache-mib auto: replaces the placeholder MoE cache by one that fills the free device memory, see llama_context_params::moe_cache_margin
     void moe_cache_resize_auto();
     bool moe_cache_warmup();
-    bool moe_cache_auto = false;
+    bool moe_cache_auto   = false;
+    bool moe_cache_warmed = false; // the warm-up clears the memory: only before the first real decode
+    // rebuilds the MoE cache with the given size (cold), and reserves the graphs for it
+    void moe_cache_rebuild(size_t size);
+    // LLAMA_KV_LAZY: maps the KV cells the next n_tokens can use, shrinking the MoE cache if the device lacks the memory;
+    // gives memory of KV cells that are no longer used back to the MoE cache. false if the cells cannot be mapped
+    bool lazy_kv_prepare(uint32_t n_tokens);
     static constexpr size_t moe_cache_auto_placeholder = 512ull*1024*1024;
 
     void synchronize();

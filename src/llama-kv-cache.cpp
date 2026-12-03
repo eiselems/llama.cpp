@@ -274,8 +274,33 @@ llama_kv_cache::llama_kv_cache(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    // LLAMA_KV_LAZY=1: large caches (>= 65536 cells, non-transposed V) reserve device address space and map memory on demand
+    if (const char * e = getenv("LLAMA_KV_LAZY"); e != nullptr && atoi(e) != 0 && !no_alloc && !v_trans && kv_size >= 65536) {
+        lazy = true;
+        if (const char * c = getenv("LLAMA_KV_LAZY_CHUNK"); c != nullptr && atoi(c) > 0) {
+            lazy_chunk = (uint32_t) atoi(c);
+        }
+    }
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_type_t buft_use = buft;
+        if (lazy) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            using lazy_type_t = ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t);
+            auto lazy_type = reg ? (lazy_type_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lazy_buffer_type") : nullptr;
+            ggml_backend_buffer_type_t lt = lazy_type ? lazy_type(buft) : nullptr;
+            if (lt) {
+                buft_use      = lt;
+                lazy_map_fn   = (decltype(lazy_map_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_lazy_buffer_map");
+                lazy_unmap_fn = (decltype(lazy_unmap_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lazy_buffer_unmap");
+            } else if (!ggml_backend_buft_is_host(buft)) {
+                LLAMA_LOG_WARN("%s: LLAMA_KV_LAZY: %s has no lazy buffer type, allocating it in full\n", __func__, ggml_backend_buft_name(buft));
+            }
+        }
+        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft_use, "kv cache");
+        if (buft_use != buft) {
+            LLAMA_LOG_INFO("%s: %10s KV buffer is mapped on demand (LLAMA_KV_LAZY, chunks of %u cells)\n", __func__, ggml_backend_buffer_name(buf), lazy_chunk);
+        }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
@@ -1250,6 +1275,90 @@ bool llama_kv_cache::get_can_shift() const {
         return false;
     }
     return true;
+}
+
+uint32_t llama_kv_cache::lazy_target(uint32_t n_tokens) const {
+    uint32_t t = 0;
+    for (uint32_t s = 0; s < v_cells.size(); ++s) {
+        t = std::max(t, std::max(v_cells[s].used_max_p1(), v_heads[s]) + n_tokens);
+    }
+    return std::min<uint32_t>(GGML_PAD(std::max<uint32_t>(t, 1), lazy_chunk), v_cells.empty() ? 0 : v_cells[0].size());
+}
+
+size_t llama_kv_cache::lazy_bytes_per_cell() const {
+    size_t b = 0;
+    for (const auto & l : layers) {
+        b += (l.k ? l.k->nb[1] : 0) + (l.v ? l.v->nb[1] : 0);
+    }
+    return b*v_cells.size();
+}
+
+bool llama_kv_cache::lazy_map_cells(uint32_t n_cells) {
+    for (const auto & l : layers) {
+        for (ggml_tensor * t : { l.k, l.v }) {
+            if (!t || !t->buffer || !lazy_map_fn) {
+                continue;
+            }
+            const size_t off = (const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer);
+            for (int64_t s = 0; s < t->ne[2]; ++s) {
+                if (!lazy_map_fn(t->buffer, off + s*t->nb[2], (size_t) n_cells*t->nb[1])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+size_t llama_kv_cache::lazy_need(uint32_t n_tokens) const {
+    if (!lazy || !lazy_map_fn) {
+        return 0;
+    }
+    const uint32_t t = lazy_target(n_tokens);
+    return t > lazy_cells ? (t - lazy_cells)*lazy_bytes_per_cell() + 2*layers.size()*v_cells.size()*(2u << 20) : 0;
+}
+
+bool llama_kv_cache::lazy_reserve(uint32_t n_tokens) {
+    if (!lazy || !lazy_map_fn) {
+        return true;
+    }
+    const uint32_t t = lazy_target(n_tokens);
+    if (t <= lazy_cells) {
+        return true;
+    }
+    if (!lazy_map_cells(t)) {
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: KV cells mapped: %u -> %u (%.0f MiB)\n", __func__, lazy_cells, t, t*lazy_bytes_per_cell()/1048576.0);
+    lazy_cells = t;
+    return true;
+}
+
+size_t llama_kv_cache::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
+    if (!lazy || !lazy_unmap_fn) {
+        return 0;
+    }
+    const uint32_t keep = lazy_target(n_tokens);
+    if (keep + min_chunks*lazy_chunk > lazy_cells) {
+        return 0;
+    }
+    size_t freed = 0;
+    for (const auto & l : layers) {
+        for (ggml_tensor * t : { l.k, l.v }) {
+            if (!t || !t->buffer) {
+                continue;
+            }
+            const size_t off = (const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer);
+            for (int64_t s = 0; s < t->ne[2]; ++s) {
+                const size_t a = off + s*t->nb[2] + (size_t) keep*t->nb[1];
+                const size_t b = off + s*t->nb[2] + (size_t) t->ne[1]*t->nb[1];
+                freed += lazy_unmap_fn(t->buffer, a, b - a);
+            }
+        }
+    }
+    LLAMA_LOG_INFO("%s: KV cells mapped: %u -> %u (%.0f MiB unmapped)\n", __func__, lazy_cells, keep, freed/1048576.0);
+    lazy_cells = keep;
+    return freed;
 }
 
 uint32_t llama_kv_cache::get_size() const {
