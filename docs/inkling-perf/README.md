@@ -31,6 +31,12 @@ Rejected or measured only:
   4 or more blocks per SM spill registers (2.3-7 ms).
 - Prefill attention at long contexts (`tests/bench-fattn-prefill-q4.cpp`, 2048 queries): 150 ms at 128k, 278 ms at 240k,
   21.7 TFLOPS in `flash_attn_ext_f16` (dequantization 1 %). F16 accumulation does not change it. Not changed.
+- Sparse decode attention (JetBrains Junie, "K2V1": 2-bit K / 1-bit V codes in VRAM, exact rows of the top 1024 cells
+  from RAM): measured only. `GGML_CUDA_FATTN_DEC_Q4_DUMP` + `scripts/inkling/attn-sparsity.py` on a real code prompt of
+  180,603 tokens (8 full-attention layers x 11 decoded tokens): the top 64 / 256 / 1024 / 4096 cells hold 0.67 / 0.75 /
+  0.83 / 0.90 of the softmax mass (layer 7: 0.70 at 1024), ~2,400 cells effectively; 80 % of a token's top 64 were in the
+  previous token's top 1024. So top-k alone loses ~17 % of the mass and the approximation of the rest decides the
+  quality. After L2 the attention is ~9 ms of ~42 ms per token at 240k: not built.
 
 ## M1: merged with upstream master 918fe468d (2026-11-29, branch `inkling-2-perf-merge`, S41, 3 interleaved rounds)
 
