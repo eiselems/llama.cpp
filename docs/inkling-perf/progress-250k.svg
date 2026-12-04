@@ -32,37 +32,37 @@ text { font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fil
 <line class="base" x1="64" x2="910" y1="346.0" y2="346.0"/>
 <text class="tick" x="56" y="350.0" text-anchor="end">0</text>
 <line class="grid" x1="64" x2="910" y1="291.0" y2="291.0"/>
-<text class="tick" x="56" y="295.0" text-anchor="end">25</text>
+<text class="tick" x="56" y="295.0" text-anchor="end">15</text>
 <line class="grid" x1="64" x2="910" y1="236.0" y2="236.0"/>
-<text class="tick" x="56" y="240.0" text-anchor="end">50</text>
+<text class="tick" x="56" y="240.0" text-anchor="end">30</text>
 <line class="grid" x1="64" x2="910" y1="181.0" y2="181.0"/>
-<text class="tick" x="56" y="185.0" text-anchor="end">75</text>
+<text class="tick" x="56" y="185.0" text-anchor="end">45</text>
 <line class="grid" x1="64" x2="910" y1="126.0" y2="126.0"/>
-<text class="tick" x="56" y="130.0" text-anchor="end">100</text>
-<polyline class="l1" points="169.8,272.9 381.2,245.4 592.8,248.2 804.2,241.6"/>
-<circle class="m1" cx="169.8" cy="272.9" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 1k 33.24 t/s</title></circle>
-<circle class="m1" cx="381.2" cy="245.4" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 1k 45.72 t/s</title></circle>
-<circle class="m1" cx="592.8" cy="248.2" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 1k 44.47 t/s</title></circle>
-<circle class="m1" cx="804.2" cy="241.6" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 1k 47.46 t/s</title></circle>
-<polyline class="l2" points="169.8,277.8 381.2,258.1 592.8,255.8 804.2,253.8"/>
-<circle class="m2" cx="169.8" cy="277.8" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 32k 31.01 t/s</title></circle>
-<circle class="m2" cx="381.2" cy="258.1" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 32k 39.96 t/s</title></circle>
-<circle class="m2" cx="592.8" cy="255.8" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 32k 41 t/s</title></circle>
-<circle class="m2" cx="804.2" cy="253.8" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 32k 41.92 t/s</title></circle>
-<polyline class="l3" points="169.8,288.4 381.2,279.5 592.8,275.5 804.2,272.8"/>
-<circle class="m3" cx="169.8" cy="288.4" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 128k 26.17 t/s</title></circle>
-<circle class="m3" cx="381.2" cy="279.5" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 128k 30.23 t/s</title></circle>
-<circle class="m3" cx="592.8" cy="275.5" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 128k 32.06 t/s</title></circle>
-<circle class="m3" cx="804.2" cy="272.8" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 128k 33.29 t/s</title></circle>
-<polyline class="l4" points="169.8,297.8 381.2,298.4 592.8,293.4 804.2,288.6"/>
-<circle class="m4" cx="169.8" cy="297.8" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 240k 21.93 t/s</title></circle>
-<circle class="m4" cx="381.2" cy="298.4" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 240k 21.63 t/s</title></circle>
-<circle class="m4" cx="592.8" cy="293.4" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 240k 23.89 t/s</title></circle>
-<circle class="m4" cx="804.2" cy="288.6" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 240k 26.08 t/s</title></circle>
-<text class="val" x="816.2" y="245.6">1k: 47.46</text>
-<text class="val" x="816.2" y="259.6">32k: 41.92</text>
-<text class="val" x="816.2" y="276.8">128k: 33.29</text>
-<text class="val" x="816.2" y="292.6">240k: 26.08</text>
+<text class="tick" x="56" y="130.0" text-anchor="end">60</text>
+<polyline class="l1" points="169.8,224.1 381.2,178.4 592.8,182.9 804.2,172.0"/>
+<circle class="m1" cx="169.8" cy="224.1" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 1k 33.24 t/s</title></circle>
+<circle class="m1" cx="381.2" cy="178.4" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 1k 45.72 t/s</title></circle>
+<circle class="m1" cx="592.8" cy="182.9" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 1k 44.47 t/s</title></circle>
+<circle class="m1" cx="804.2" cy="172.0" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 1k 47.46 t/s</title></circle>
+<polyline class="l2" points="169.8,232.3 381.2,199.5 592.8,195.7 804.2,192.3"/>
+<circle class="m2" cx="169.8" cy="232.3" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 32k 31.01 t/s</title></circle>
+<circle class="m2" cx="381.2" cy="199.5" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 32k 39.96 t/s</title></circle>
+<circle class="m2" cx="592.8" cy="195.7" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 32k 41 t/s</title></circle>
+<circle class="m2" cx="804.2" cy="192.3" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 32k 41.92 t/s</title></circle>
+<polyline class="l3" points="169.8,250.0 381.2,235.2 592.8,228.4 804.2,223.9"/>
+<circle class="m3" cx="169.8" cy="250.0" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 128k 26.17 t/s</title></circle>
+<circle class="m3" cx="381.2" cy="235.2" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 128k 30.23 t/s</title></circle>
+<circle class="m3" cx="592.8" cy="228.4" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 128k 32.06 t/s</title></circle>
+<circle class="m3" cx="804.2" cy="223.9" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 128k 33.29 t/s</title></circle>
+<polyline class="l4" points="169.8,265.6 381.2,266.7 592.8,258.4 804.2,250.4"/>
+<circle class="m4" cx="169.8" cy="265.6" r="5"><title>L0 M1 baseline: 2.25 GiB KV reserved up front (922be20ab): 240k 21.93 t/s</title></circle>
+<circle class="m4" cx="381.2" cy="266.7" r="5"><title>L1 KV cells mapped on demand, free VRAM to the MoE cache (6e954048b): 240k 21.63 t/s</title></circle>
+<circle class="m4" cx="592.8" cy="258.4" r="5"><title>L2 + pipelined q4_0 decode attention from 8k cells (ae0b04d64): 240k 23.89 t/s</title></circle>
+<circle class="m4" cx="804.2" cy="250.4" r="5"><title>L3 no f16 K/V scratch for the q4_0 decode kernel (9037501ce): 240k 26.08 t/s</title></circle>
+<text class="val" x="816.2" y="176.0">1k: 47.46</text>
+<text class="val" x="816.2" y="196.3">32k: 41.92</text>
+<text class="val" x="816.2" y="227.9">128k: 33.29</text>
+<text class="val" x="816.2" y="254.4">240k: 26.08</text>
 <text class="ptitle" x="64" y="400">Prefill of a prompt of</text>
 <line class="base" x1="64" x2="910" y1="630.0" y2="630.0"/>
 <text class="tick" x="56" y="634.0" text-anchor="end">0</text>
