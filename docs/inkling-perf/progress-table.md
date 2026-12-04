@@ -41,3 +41,4 @@
 | S40 | default: S37 + bartowski IQ4_XS (15.1 GB, same eval scores as IQ4_NL) | `-` | 7803 | 1004.4 | 1435.0 | 50.6 | 44.0 |
 | S41 | winner: S39 (slot padding fixed) + bartowski IQ4_XS | `6ed80b1c8` | 7803 | 1148.2 | 1560.0 | 50.4 | 44.6 |
 | M1 | merged with upstream master 918fe468d: S41 unchanged | `d39205193` | 7803 | 1122.5 | 1547.0 | 50.23 | 44.1 |
+| M2 | + pipelined q4_0 decode attention from 8k cells | `ae0b04d64` | 7803 | 1128.8 | 1555.9 | 51.14 | 45.44 |
