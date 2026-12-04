@@ -293,6 +293,10 @@ bool llama_memory_hybrid::lazy_reserve(uint32_t n_tokens) {
     return mem_attn->lazy_reserve(n_tokens);
 }
 
+void llama_memory_hybrid::lazy_set_prepare(std::function<bool(uint32_t)> fn) {
+    mem_attn->lazy_set_prepare(std::move(fn));
+}
+
 size_t llama_memory_hybrid::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
     return mem_attn->lazy_trim_to(n_tokens, min_chunks);
 }

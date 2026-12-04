@@ -157,6 +157,9 @@ struct llama_memory_i {
     // unmaps the device memory of the cells beyond those the next n_tokens can use, if that is at least min_chunks chunks;
     // returns the bytes freed; the device must be idle
     virtual size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) { (void) n_tokens; (void) min_chunks; return 0; }
+    // called by a lazy cache before a state restore writes n_tokens cells (false: no device memory for them):
+    // the context frees device memory first (smaller MoE cache), as before a decode
+    virtual void lazy_set_prepare(std::function<bool(uint32_t)> fn) { (void) fn; }
 
     //
     // state write/read

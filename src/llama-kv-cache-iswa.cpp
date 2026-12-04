@@ -362,6 +362,11 @@ bool llama_kv_cache_iswa::lazy_reserve(uint32_t n_tokens) {
     return kv_base->lazy_reserve(n_tokens) && kv_swa->lazy_reserve(n_tokens);
 }
 
+void llama_kv_cache_iswa::lazy_set_prepare(std::function<bool(uint32_t)> fn) {
+    kv_base->lazy_set_prepare(fn);
+    kv_swa->lazy_set_prepare(fn);
+}
+
 size_t llama_kv_cache_iswa::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
     return kv_base->lazy_trim_to(n_tokens, min_chunks) + kv_swa->lazy_trim_to(n_tokens, min_chunks);
 }
