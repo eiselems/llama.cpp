@@ -13,7 +13,9 @@
 #include "common.cuh"
 #include "fattn-dec-q4.cuh"
 
+#include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #define DEC_Q4_D        128                  // head size
 #define DEC_Q4_LANES    8                    // lanes per cell, 16 dims each
@@ -268,6 +270,46 @@ static __global__ void fattn_dec_q4_combine(
     dst[(int64_t) h*DEC_Q4_D + d] = S > 0.0f ? A/S : 0.0f;
 }
 
+// GGML_CUDA_FATTN_DEC_Q4_DUMP=file: the attention logits (bias and mask included) of the first query of decode calls
+// with at least 65536 K/V cells are appended to file, for an analysis of sparse attention; slow, for experiments only
+static __global__ void fattn_dec_q4_logits(
+        const float * __restrict__ Q, const char * __restrict__ K, const half * __restrict__ mask,
+        const float * __restrict__ table, const int32_t * __restrict__ positions, float * __restrict__ out,
+        const int n_kv, const int gqa, const float scale, const int64_t q_nb2, const int64_t k_nb1, const int64_t k_nb2,
+        const int64_t t_s_head, const int64_t t_s_bin, const int n_bins, const int n_pos_cols,
+        const float * __restrict__ bias_sinks, const int64_t bs_s_head) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int h = blockIdx.y;
+    if (c >= n_kv) {
+        return;
+    }
+    const float m = __half2float(mask[c]);
+    if (isinf(m) && m < 0.0f) {
+        out[(int64_t) h*n_kv + c] = -INFINITY;
+        return;
+    }
+    const float * qh = (const float *) ((const char *) Q + h*q_nb2);
+    const block_q4_0 * row = (const block_q4_0 *) (K + c*k_nb1 + (h/gqa)*k_nb2);
+    float s = 0.0f;
+    for (int b = 0; b < DEC_Q4_D/QK4_0; ++b) {
+        const float d = __half2float(row[b].d);
+        for (int j = 0; j < QK4_0/2; ++j) {
+            const int byte = row[b].qs[j];
+            s += qh[32*b + j]*d*float((byte & 0x0F) - 8) + qh[32*b + j + 16]*d*float((byte >> 4) - 8);
+        }
+    }
+    const int32_t pq = positions[n_pos_cols];
+    const int32_t pc = positions[c];
+    const int64_t dpos = (int64_t) pq - pc;
+    const int extent = n_bins - 1;
+    const int bin = pc >= 0 && dpos >= 0 && dpos < extent ? (int) dpos : extent;
+    float t = table[bin*t_s_bin + h*t_s_head];
+    if (bias_sinks) {
+        t = __fsub_rn(t, bias_sinks[h*bs_s_head]);
+    }
+    out[(int64_t) h*n_kv + c] = s*scale + __half2float(__float2half(m + t));
+}
+
 bool ggml_cuda_fattn_dec_q4_applies(const ggml_tensor * dst) {
     static const int64_t min_kv = [] { const char * e = getenv("GGML_CUDA_FATTN_DEC_Q4"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
     if (min_kv <= 0) {
@@ -329,6 +371,25 @@ void ggml_cuda_fattn_dec_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     ggml_cuda_pool_alloc<float2> part_meta(ctx.pool(), (size_t) Q->ne[2]*n_split);
 
     cudaStream_t stream = ctx.stream();
+    static const char * dump_path = getenv("GGML_CUDA_FATTN_DEC_Q4_DUMP");
+    if (dump_path && n_kv >= 65536) {
+        const int n_head = (int) Q->ne[2];
+        ggml_cuda_pool_alloc<float> logits(ctx.pool(), (size_t) n_head*n_kv);
+        fattn_dec_q4_logits<<<dim3((n_kv + 127)/128, n_head, 1), 128, 0, stream>>>(
+            (const float *) Q->data, (const char *) K->data, (const half *) mask->data, (const float *) table->data,
+            (const int32_t *) pos->data, logits.ptr, n_kv, gqa, scale, Q->nb[2], K->nb[1], K->nb[2],
+            table->nb[0]/(int64_t) sizeof(float), table->nb[1]/(int64_t) sizeof(float), (int) table->ne[1], (int) pos->ne[0],
+            bias_sinks ? (const float *) bias_sinks->data : nullptr, bias_sinks ? bias_sinks->nb[1]/(int64_t) sizeof(float) : 0);
+        std::vector<float> host((size_t) n_head*n_kv);
+        CUDA_CHECK(cudaMemcpyAsync(host.data(), logits.ptr, host.size()*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (FILE * f = fopen(dump_path, "ab")) {
+            const int32_t hdr[3] = { n_head, n_kv, (int32_t) (intptr_t) K->data % 1000003 }; // the last value tells the layers apart
+            fwrite(hdr, sizeof(hdr), 1, f);
+            fwrite(host.data(), sizeof(float), host.size(), f);
+            fclose(f);
+        }
+    }
     const dim3 grid(n_split, n_hkv, 1);
     const dim3 block(DEC_Q4_NWARPS*WARP_SIZE, 1, 1);
 #define DEC_Q4_LAUNCH(G) if (pipe) DEC_Q4_LAUNCH_P(G, true) else DEC_Q4_LAUNCH_P(G, false)
