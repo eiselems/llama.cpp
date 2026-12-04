@@ -160,6 +160,7 @@ public:
     size_t lazy_need(uint32_t n_tokens) const override;
     bool   lazy_reserve(uint32_t n_tokens) override;
     size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) override;
+    void   lazy_set_prepare(std::function<bool(uint32_t)> fn) override;
 
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
@@ -356,6 +357,7 @@ private:
     bool     lazy = false;
     uint32_t lazy_chunk = 16384;
     uint32_t lazy_cells = 0;
+    std::function<bool(uint32_t)> lazy_prepare;
     bool   (*lazy_map_fn)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
     size_t (*lazy_unmap_fn)(ggml_backend_buffer_t, size_t, size_t) = nullptr;
     uint32_t lazy_target(uint32_t n_tokens) const;

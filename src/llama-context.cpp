@@ -605,6 +605,11 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        // LLAMA_KV_LAZY: a state restore maps its cells the way a decode does
+        if (memory) {
+            memory->lazy_set_prepare([this](uint32_t n_tokens) { return lazy_kv_prepare(n_tokens); });
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");

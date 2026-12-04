@@ -1338,6 +1338,10 @@ bool llama_kv_cache::lazy_reserve(uint32_t n_tokens) {
     return true;
 }
 
+void llama_kv_cache::lazy_set_prepare(std::function<bool(uint32_t)> fn) {
+    lazy_prepare = std::move(fn);
+}
+
 size_t llama_kv_cache::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
     if (!lazy || !lazy_unmap_fn) {
         return 0;
@@ -2604,6 +2608,11 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+
+        // lazy cells: map the cells of the restore first (as before a decode), or the writes below run out of device memory
+        if (lazy && lazy_prepare && !lazy_prepare(cell_count)) {
+            throw std::runtime_error("failed to restore kv cache: no device memory for the cells");
+        }
 
         slot_info sinfo;
 
