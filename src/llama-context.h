@@ -60,6 +60,8 @@ struct llama_context {
 
     // --moe-cache-mib auto: replaces the placeholder MoE cache by one that fills the free device memory, see llama_context_params::moe_cache_margin
     void moe_cache_resize_auto();
+    bool moe_cache_warmup();
+    bool moe_cache_auto = false;
     static constexpr size_t moe_cache_auto_placeholder = 512ull*1024*1024;
 
     void synchronize();

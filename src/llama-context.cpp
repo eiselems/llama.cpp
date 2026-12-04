@@ -594,7 +594,7 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        const bool moe_cache_auto = cparams.moe_cache_size == LLAMA_MOE_CACHE_AUTO;
+        moe_cache_auto = cparams.moe_cache_size == LLAMA_MOE_CACHE_AUTO;
         if (moe_cache_auto) {
             // first a small cache, so the compute buffers are reserved for a graph that reads the cache
             cparams.moe_cache_size = moe_cache_auto_placeholder;
@@ -604,10 +604,6 @@ llama_context::llama_context(
         }
 
         sched_reserve();
-
-        if (moe_cache_auto && !model.no_alloc()) {
-            moe_cache_resize_auto();
-        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -624,6 +620,10 @@ llama_context::llama_context(
         for (int i = 0; i < n_vocab; ++i) {
             sampling.token_ids_full_vocab[i] = i;
         }
+    }
+
+    if (moe_cache_auto && !model.no_alloc()) {
+        moe_cache_resize_auto();
     }
 }
 
@@ -776,10 +776,62 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+bool llama_context::moe_cache_warmup() {
+    if (!llama_model_has_decoder(&model) || llama_model_has_encoder(&model)) {
+        return false;
+    }
+
+    llama_token token = model.vocab.token_bos();
+    if (token == LLAMA_TOKEN_NULL) {
+        token = 0;
+    }
+    const int32_t n_ubatch = (int32_t) std::min(cparams.n_ubatch, cparams.n_ctx);
+    std::vector<float> zeros(llama_model_n_embd_out(&model), 0.0f);
+
+    const int64_t t_start_us = ggml_time_us();
+
+    // one full ubatch (prefill kernels, BLAS) and one token (decode kernels)
+    llama_batch_ext * batch = llama_batch_ext_init(this);
+    int ret = 0;
+    for (const int32_t n_tokens : { n_ubatch, 1 }) {
+        const llama_pos pos0 = n_tokens == 1 ? n_ubatch : 0;
+        if (pos0 + n_tokens > (int32_t) cparams.n_ctx) {
+            break;
+        }
+        llama_batch_ext_clear(batch);
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const int32_t   idx = llama_batch_ext_add_token(batch, 0, token);
+            const llama_pos pos = pos0 + i;
+            llama_batch_ext_set_pos(batch, idx, &pos);
+            llama_batch_ext_set_embd_state(batch, idx, { zeros.data(), 1, zeros.size() }); // ignored without a state input
+        }
+        llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
+        ret = decode(*batch);
+        if (ret != 0) {
+            break;
+        }
+    }
+    llama_batch_ext_free(batch);
+
+    memory->clear(true);
+    synchronize();
+    perf_reset();
+
+    if (ret != 0) {
+        LLAMA_LOG_WARN("%s: warm-up decode failed (%d), the MoE cache size does not include the runtime buffers\n", __func__, ret);
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: warm-up with %d tokens took %.2f s\n", __func__, n_ubatch, (ggml_time_us() - t_start_us)/1e6);
+    return true;
+}
+
 void llama_context::moe_cache_resize_auto() {
     if (!moe_cache) {
         return; // no layer has its experts in host memory
     }
+
+    // the backends allocate memory pools, BLAS handles and kernels on first use: run a warm-up so the free memory measured below excludes them
+    moe_cache_warmup();
 
     // the free memory of the devices that hold the cache, plus the placeholder cache that is freed below
     size_t avail = 0;
