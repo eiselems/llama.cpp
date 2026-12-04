@@ -31,7 +31,7 @@ Rejected or measured only:
   grows back) and the 200k conversation again: the restore wrote the cells without freeing device memory first,
   `ggml_cuda_lazy_map_or_abort` aborted and the core dump went past the 24 GB scope (OOM kill). A state restore now calls
   the same preparation as a decode (MoE cache 2969 -> 1049 MiB for the cells, regrown afterwards); 3 cycles at 200k pass,
-  RSS 13.8-15.8 GiB. Free VRAM drops ~30 MiB per cycle (MoE cache 2969 -> 2938 -> 2911 MiB), not chased.
+  RSS 13.8-15.8 GiB. The MoE cache it grows back to settles: 2969, 2938, 2911, 2905, 2904, 2904, 2890 MiB and then 2890 for 4 more cycles (a high-water mark of the CUDA pool, no leak).
 - RAM with vision on (150k text, then 6 turns with a screenshot each): anonymous RSS 14.3 -> 15.2 GiB, ~0.16 GiB per
   image turn, mostly two context checkpoints of 48.7 MiB each (max 32 = 1.5 GiB). No leak. The pi run that was
   OOM-killed at ~239k (22 GB cap, before lazy KV) is not explained by this: 15 + 1.5 GiB of checkpoints + saved prompt
