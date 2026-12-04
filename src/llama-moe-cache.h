@@ -17,6 +17,8 @@ struct llama_moe_cache_layer {
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
+    ggml_tensor * pred_next = nullptr; // decode, LLAMA_MOE_CACHE_PREDICT: I32 experts predicted for the next layer application
+    ggml_tensor * weights   = nullptr; // F32 [1, n_expert_used, n_tokens] router weights of the selected experts (LLAMA_MOE_CACHE_SKIP)
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -63,13 +65,19 @@ public:
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
-    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
+    // sched: to read the selected experts from the host copy the scheduler made for the CPU experts, if there is one
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched = nullptr);
 
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+    // whether expert e of host expert tensor w is in the cache (copy_experts would copy it)
+    bool has_expert(const ggml_tensor * w, int64_t e) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // LLAMA_MOE_CACHE_PREDICT > 0: the graph may pass the experts predicted for the next layer application
+    bool predict_enabled() const;
 
 private:
     struct impl;

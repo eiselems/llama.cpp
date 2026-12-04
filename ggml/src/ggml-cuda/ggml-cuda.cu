@@ -64,6 +64,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/inkling2.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -1022,10 +1023,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// lazy buffer: reserved virtual address space, device memory mapped in granules on demand (see ggml_backend_cuda_lazy_buffer_map)
+struct ggml_cuda_lazy_vm {
+    CUdeviceptr base = 0;
+    size_t size = 0;
+    size_t gran = 0;
+    int physical_device = 0;
+    std::vector<uint8_t> mapped; // per granule
+    size_t n_mapped = 0;         // granules
+};
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    ggml_cuda_lazy_vm * lazy = nullptr;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1033,9 +1045,72 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (lazy) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (size_t i = 0; i < lazy->mapped.size(); ++i) {
+                if (lazy->mapped[i]) {
+                    CU_CHECK(cuMemUnmap(lazy->base + i*lazy->gran, lazy->gran));
+                }
+            }
+            CU_CHECK(cuMemAddressFree(lazy->base, lazy->size));
+            delete lazy;
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
+
+#if defined(GGML_USE_VMM)
+// maps the granules of [offset, offset + size) that are not mapped yet and zeroes them; false if the device is out of memory
+static bool ggml_cuda_lazy_map(ggml_backend_cuda_buffer_context * ctx, size_t offset, size_t size) {
+    ggml_cuda_lazy_vm * vm = ctx->lazy;
+    if (size == 0) {
+        return true;
+    }
+    GGML_ASSERT(offset + size <= vm->size);
+    const size_t g0 = offset/vm->gran;
+    const size_t g1 = (offset + size + vm->gran - 1)/vm->gran;
+    ggml_cuda_set_device(ctx->device);
+    for (size_t g = g0; g < g1; ++g) {
+        if (vm->mapped[g]) {
+            continue;
+        }
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = vm->physical_device;
+        CUmemGenericAllocationHandle handle;
+        CUresult err = cuMemCreate(&handle, vm->gran, &prop, 0);
+        if (err == CUDA_ERROR_OUT_OF_MEMORY) {
+            return false;
+        }
+        CU_CHECK(err);
+        const CUdeviceptr ptr = vm->base + g*vm->gran;
+        CU_CHECK(cuMemMap(ptr, vm->gran, 0, handle, 0));
+        CU_CHECK(cuMemRelease(handle));
+        CUmemAccessDesc access = {};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = vm->physical_device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU_CHECK(cuMemSetAccess(ptr, vm->gran, &access, 1));
+        CUDA_CHECK(cudaMemset((void *) ptr, 0, vm->gran)); // masked cells must not hold NaNs
+        vm->mapped[g] = 1;
+        vm->n_mapped++;
+    }
+    return true;
+}
+
+static void ggml_cuda_lazy_map_or_abort(ggml_backend_cuda_buffer_context * ctx, const void * ptr, size_t size) {
+    if (ctx->lazy && !ggml_cuda_lazy_map(ctx, (size_t) ((const char *) ptr - (const char *) ctx->dev_ptr), size)) {
+        GGML_ABORT("%s: out of device memory while mapping %zu bytes of a lazy buffer", __func__, size);
+    }
+}
+#else
+static void ggml_cuda_lazy_map_or_abort(ggml_backend_cuda_buffer_context *, const void *, size_t) {}
+#endif
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1065,6 +1140,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
 
         if (padded_size > original_size) {
+            ggml_cuda_lazy_map_or_abort(ctx, (char *)tensor->data + original_size, padded_size - original_size);
             ggml_cuda_set_device(ctx->device);
             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1076,6 +1152,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, size);
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1084,6 +1161,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, size);
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1101,6 +1179,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    if (n_copies > 0) {
+        ggml_cuda_lazy_map_or_abort(ctx, (char *) tensor->data + offset, (n_copies - 1)*stride_tensor + size);
+    }
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1120,6 +1201,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    for (size_t i = 0; ctx->lazy && i < n_tensors; i++) {
+        ggml_cuda_lazy_map_or_abort(ctx, (char *) tensors[i]->data + offsets[i], sizes[i]);
+    }
     ggml_cuda_set_device(ctx->device);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -1244,6 +1328,17 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_VMM)
+    if (ctx->lazy) { // only the mapped granules
+        for (size_t g = 0; g < ctx->lazy->mapped.size(); ++g) {
+            if (ctx->lazy->mapped[g]) {
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + g*ctx->lazy->gran, value, ctx->lazy->gran, cudaStreamPerThread));
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1360,6 +1455,118 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// lazy CUDA buffer type: same interface as the CUDA buffer type (the backend uses its tensors like any CUDA tensor), but
+// allocations only reserve virtual address space; device memory is mapped with ggml_backend_cuda_lazy_buffer_map, or
+// implicitly by memset/set_tensor
+#if defined(GGML_USE_VMM)
+static ggml_backend_buffer_t ggml_backend_cuda_lazy_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+    const int device = buft_ctx->device;
+    ggml_cuda_set_device(device);
+    auto * vm = new ggml_cuda_lazy_vm;
+    vm->gran = ggml_cuda_info().devices[device].vmm_granularity;
+    vm->physical_device = ggml_cuda_get_physical_device(device);
+    vm->size = GGML_PAD(std::max<size_t>(size, 1), vm->gran);
+    CUresult err = cuMemAddressReserve(&vm->base, vm->size, 0, 0, 0);
+    if (err != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of virtual memory failed\n", __func__, vm->size/1024.0/1024.0);
+        delete vm;
+        return nullptr;
+    }
+    vm->mapped.assign(vm->size/vm->gran, 0);
+    auto * ctx = new ggml_backend_cuda_buffer_context(device, (void *) vm->base);
+    ctx->lazy = vm;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+#endif
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_lazy_buffer_type(ggml_backend_buffer_type_t buft) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    if (!ggml_cuda_info().devices[device].vmm) {
+        return nullptr;
+    }
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES];
+    static bool init[GGML_CUDA_MAX_DEVICES] = {};
+    if (!init[device]) {
+        types[device] = *buft;
+        types[device].iface.alloc_buffer = ggml_backend_cuda_lazy_buffer_type_alloc_buffer;
+        types[device].context = new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device)};
+        init[device] = true;
+    }
+    return &types[device];
+#else
+    GGML_UNUSED(buft);
+    return nullptr;
+#endif
+}
+
+// maps [offset, offset + size) of a lazy buffer, false if out of device memory (or not a lazy buffer)
+static bool ggml_backend_cuda_lazy_buffer_map(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    return ctx->lazy && ggml_cuda_lazy_map(ctx, offset, size);
+#else
+    GGML_UNUSED_VARS(buffer, offset, size);
+    return false;
+#endif
+}
+
+// unmaps the granules that lie entirely in [offset, offset + size); the caller makes sure the device does not use them
+// returns the bytes unmapped
+static size_t ggml_backend_cuda_lazy_buffer_unmap(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+#if defined(GGML_USE_VMM)
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return 0;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_lazy_vm * vm = ctx->lazy;
+    if (!vm || size == 0) {
+        return 0;
+    }
+    const size_t g0 = (offset + vm->gran - 1)/vm->gran;
+    const size_t g1 = std::min(vm->mapped.size(), (offset + size)/vm->gran);
+    size_t n = 0;
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (size_t g = g0; g < g1; ++g) {
+        if (vm->mapped[g]) {
+            CU_CHECK(cuMemUnmap(vm->base + g*vm->gran, vm->gran));
+            vm->mapped[g] = 0;
+            vm->n_mapped--;
+            n++;
+        }
+    }
+    return n*vm->gran;
+#else
+    GGML_UNUSED_VARS(buffer, offset, size);
+    return 0;
+#endif
+}
+
+// bytes mapped in a lazy buffer, SIZE_MAX if it is not a lazy buffer
+static size_t ggml_backend_cuda_lazy_buffer_mapped(ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM)
+    if (ggml_backend_buffer_is_cuda(buffer)) {
+        auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+        if (ctx->lazy) {
+            return ctx->lazy->n_mapped*ctx->lazy->gran;
+        }
+    }
+#else
+    GGML_UNUSED(buffer);
+#endif
+    return SIZE_MAX;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -1769,7 +1976,65 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <mutex>
+#include <unordered_map>
+
+// GGML_CUDA_HOST_HUGEPAGES=1: pinned host buffers from anonymous memory with transparent huge pages, registered with CUDA,
+// instead of cudaMallocHost (4 KiB pages): fewer TLB misses when the CPU reads them (MoE experts kept in host memory)
+static bool ggml_cuda_host_hugepages() {
+    static const bool v = [] { const char * e = getenv("GGML_CUDA_HOST_HUGEPAGES"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+static std::mutex ggml_cuda_host_huge_mutex;
+struct ggml_cuda_host_huge_map { void * raw; size_t mapped; };
+static std::unordered_map<void *, ggml_cuda_host_huge_map> ggml_cuda_host_huge; // registered buffer -> its mapping
+
+static void * ggml_cuda_host_malloc_huge(size_t size) {
+    constexpr size_t huge = 2u << 20;
+    const size_t mapped = (size + huge - 1) / huge * huge + huge;
+    void * raw = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) {
+        return nullptr;
+    }
+    // 2 MiB aligned start, the head and the tail beyond the size stay mapped and are unmapped with the rest
+    void * ptr = (void *) (((uintptr_t) raw + huge - 1) / huge * huge);
+    madvise(ptr, (size + huge - 1) / huge * huge, MADV_HUGEPAGE);
+    const cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        munmap(raw, mapped);
+        GGML_LOG_WARN("%s: cudaHostRegister of %.2f MiB failed: %s, using cudaMallocHost\n", __func__, size/1024.0/1024.0, cudaGetErrorString(err));
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_huge_mutex);
+    ggml_cuda_host_huge[ptr] = { raw, mapped };
+    return ptr;
+}
+
+// true if ptr was a huge page buffer (now freed)
+static bool ggml_cuda_host_free_huge(void * ptr) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_huge_mutex);
+    auto it = ggml_cuda_host_huge.find(ptr);
+    if (it == ggml_cuda_host_huge.end()) {
+        return false;
+    }
+    const ggml_cuda_host_huge_map m = it->second;
+    ggml_cuda_host_huge.erase(it);
+    CUDA_CHECK(cudaHostUnregister(ptr));
+    munmap(m.raw, m.mapped);
+    return true;
+}
+#endif
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+#if defined(__linux__)
+    if (ggml_cuda_host_free_huge(buffer->context)) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -1777,6 +2042,14 @@ static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
     }
+
+#if defined(__linux__)
+    if (ggml_cuda_host_hugepages()) {
+        if (void * p = ggml_cuda_host_malloc_huge(size)) {
+            return p;
+        }
+    }
+#endif
 
     void * ptr = nullptr;
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
@@ -3280,7 +3553,68 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_CUDA_NODE_PROFILE=FILE (debugging aid): time every node or fused run of nodes with CUDA events (CUDA graphs off)
+// and rewrite FILE with the totals per op and tensor name (layer suffix removed) after every graph
+struct ggml_cuda_node_prof_entry { double ms = 0.0; int64_t n = 0; };
+static std::map<std::string, ggml_cuda_node_prof_entry> & ggml_cuda_node_prof_totals() {
+    static auto * totals = new std::map<std::string, ggml_cuda_node_prof_entry>(); // never destroyed
+    return *totals;
+}
+static const char * ggml_cuda_node_prof_file() {
+    static const char * f = getenv("GGML_CUDA_NODE_PROFILE");
+    return f && *f ? f : nullptr;
+}
+static bool ggml_cuda_node_prof_enabled() {
+    return ggml_cuda_node_prof_file() != nullptr;
+}
+static void ggml_cuda_node_prof_print() {
+    std::vector<std::pair<std::string, ggml_cuda_node_prof_entry>> v(ggml_cuda_node_prof_totals().begin(), ggml_cuda_node_prof_totals().end());
+    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    for (const auto & e : v) {
+        total += e.second.ms;
+    }
+    FILE * f = fopen(ggml_cuda_node_prof_file(), "w");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "total %.1f ms\n", total);
+    for (const auto & e : v) {
+        fprintf(f, "%9.1f ms %5.1f %% %7lld  %s\n", e.second.ms, 100.0*e.second.ms/total, (long long) e.second.n, e.first.c_str());
+    }
+    fclose(f);
+}
+static std::string ggml_cuda_node_prof_key(const ggml_tensor * first, const ggml_tensor * last) {
+    auto strip = [](const char * name) {
+        std::string n(name);
+        size_t p = n.find_last_of('-');
+        if (p != std::string::npos && p + 1 < n.size() && n.find_first_not_of("0123456789", p + 1) == std::string::npos) {
+            n.resize(p);
+        }
+        return n;
+    };
+    std::string k = std::string(ggml_op_desc(first));
+    if (first != last) {
+        k = "FUSED " + k + ".." + ggml_op_desc(last);
+    }
+    return k + " [" + strip(last->name) + "] " + std::to_string(last->ne[0]) + "x" + std::to_string(last->ne[1]) + "x" + std::to_string(last->ne[2]);
+}
+
+// GGML_CUDA_Q8_1_REUSE: a node that writes into the input of the cached q8_1 copy makes it stale
+static void ggml_cuda_q8_1_reuse_check(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    ggml_cuda_q8_1_reuse & qr = cuda_ctx->q8_1_reuse;
+    if (!qr.valid || node->data == nullptr) {
+        return;
+    }
+    const char * d0 = (const char *) node->data;
+    const char * d1 = d0 + ggml_nbytes(node);
+    if (d0 < qr.data_end && qr.data < d1) {
+        qr.valid = false;
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    cuda_ctx->q8_1_reuse.valid = false; // inputs may have been written between graphs
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -3436,9 +3770,35 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cudaEvent_t prof_ev[2] = { nullptr, nullptr };
+                const bool prof = !use_cuda_graph && ggml_cuda_node_prof_enabled();
+                if (prof) {
+                    CUDA_CHECK(cudaEventCreate(&prof_ev[0]));
+                    CUDA_CHECK(cudaEventCreate(&prof_ev[1]));
+                    CUDA_CHECK(cudaEventRecord(prof_ev[0], cuda_ctx->stream()));
+                }
+                auto prof_end = [&](const ggml_tensor * last) {
+                    if (!prof) {
+                        return;
+                    }
+                    CUDA_CHECK(cudaEventRecord(prof_ev[1], cuda_ctx->stream()));
+                    CUDA_CHECK(cudaEventSynchronize(prof_ev[1]));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, prof_ev[0], prof_ev[1]));
+                    auto & e = ggml_cuda_node_prof_totals()[ggml_cuda_node_prof_key(node, last)];
+                    e.ms += ms;
+                    e.n  += 1;
+                    CUDA_CHECK(cudaEventDestroy(prof_ev[0]));
+                    CUDA_CHECK(cudaEventDestroy(prof_ev[1]));
+                };
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    prof_end(cgraph->nodes[i + nodes_to_skip]);
+                    for (int k = i; k <= i + nodes_to_skip; ++k) {
+                        ggml_cuda_q8_1_reuse_check(cuda_ctx, cgraph->nodes[k]);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3470,11 +3830,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                prof_end(node);
+                ggml_cuda_q8_1_reuse_check(cuda_ctx, node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
+        }
+
+        if (!use_cuda_graph && ggml_cuda_node_prof_enabled()) {
+            ggml_cuda_node_prof_print(); // cumulative totals so far
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -3575,6 +3941,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    if (ggml_cuda_node_prof_enabled()) {
+        use_cuda_graph             = false; // GGML_CUDA_NODE_PROFILE times the nodes one by one
+        cuda_graph_update_required = false;
+    }
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
@@ -4748,6 +5119,17 @@ static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, g
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 
+static bool ggml_backend_cuda_device_event_query(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    const cudaError_t err = cudaEventQuery((cudaEvent_t)event->context);
+    if (err == cudaErrorNotReady) {
+        (void) cudaGetLastError(); // not an error, clear it
+        return false;
+    }
+    CUDA_CHECK(err);
+    return true;
+}
+
 static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .get_name                = */ ggml_backend_cuda_device_get_name,
     /* .get_description         = */ ggml_backend_cuda_device_get_description,
@@ -4764,6 +5146,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .event_new               = */ ggml_backend_cuda_device_event_new,
     /* .event_free              = */ ggml_backend_cuda_device_event_free,
     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
+    /* .event_query             = */ ggml_backend_cuda_device_event_query,
 };
 
 // backend reg
@@ -4878,6 +5261,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_map") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_map;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_unmap") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_unmap;
+    }
+    if (strcmp(name, "ggml_backend_lazy_buffer_mapped") == 0) {
+        return (void *)ggml_backend_cuda_lazy_buffer_mapped;
     }
     return nullptr;
 }

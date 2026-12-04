@@ -423,6 +423,12 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_b
 }
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    // the indexed bias with the index from positions, the mask from positions or the sinks folded into the table: CUDA only
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_has_indexed_bias(op) &&
+            (ggml_flash_attn_ext_bias_from_positions(op) || ggml_flash_attn_ext_mask_from_positions(op) || op->src[8] != nullptr)) {
+        return false;
+    }
+
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
 
@@ -443,7 +449,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     switch (op->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
-            return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_validate_flash_attn_ext_indexed_bias(op);
         case GGML_OP_CUSTOM: {
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);

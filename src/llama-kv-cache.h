@@ -157,6 +157,11 @@ public:
     // llama_kv_cache specific API
     //
 
+    size_t lazy_need(uint32_t n_tokens) const override;
+    bool   lazy_reserve(uint32_t n_tokens) override;
+    size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) override;
+    void   lazy_set_prepare(std::function<bool(uint32_t)> fn) override;
+
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
@@ -258,7 +263,8 @@ public:
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_relative_pos(ggml_tensor * dst, const ggml_tensor * rows, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_bias_positions(ggml_tensor * dst, const ggml_tensor * rows, const llama_ubatch * ubatch) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -347,6 +353,17 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // LLAMA_KV_LAZY: buffers mapped on demand, in chunks of lazy_chunk cells; lazy_cells cells of each stream are mapped
+    bool     lazy = false;
+    uint32_t lazy_chunk = 16384;
+    uint32_t lazy_cells = 0;
+    std::function<bool(uint32_t)> lazy_prepare;
+    bool   (*lazy_map_fn)  (ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    size_t (*lazy_unmap_fn)(ggml_backend_buffer_t, size_t, size_t) = nullptr;
+    uint32_t lazy_target(uint32_t n_tokens) const;
+    size_t   lazy_bytes_per_cell() const;
+    bool     lazy_map_cells(uint32_t n_cells);
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -465,7 +482,8 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_relative_pos(ggml_tensor * dst, const ggml_tensor * rows, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_bias_positions(ggml_tensor * dst, const ggml_tensor * rows, const llama_ubatch * ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

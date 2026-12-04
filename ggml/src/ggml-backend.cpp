@@ -968,6 +968,15 @@ void ggml_backend_event_synchronize(ggml_backend_event_t event) {
     event->device->iface.event_synchronize(event->device, event);
 }
 
+bool ggml_backend_event_query(ggml_backend_event_t event) {
+    GGML_ASSERT(event);
+    if (event->device->iface.event_query) {
+        return event->device->iface.event_query(event->device, event);
+    }
+    ggml_backend_event_synchronize(event);
+    return true;
+}
+
 void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     GGML_ASSERT(backend);
     GGML_ASSERT(backend->iface.event_wait != NULL);
@@ -1241,6 +1250,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    ggml_backend_sched_place_callback callback_place;
+    void * callback_place_user_data;
+
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
@@ -1269,6 +1281,13 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // asynchronous copies of host (CPU split) results to a device, see ggml_backend_sched_copy_input
+    // the host memory they read must not be written until they are done: waited for before the next CPU split and before prefetches
+    ggml_backend_event_t h2d_events[GGML_SCHED_MAX_BACKENDS]; // created on first use
+    bool                 h2d_tried [GGML_SCHED_MAX_BACKENDS];
+    bool                 h2d_pending[GGML_SCHED_MAX_BACKENDS];
+    int                  h2d_async; // GGML_SCHED_ASYNC_H2D, default 1
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -1494,6 +1513,8 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -1813,6 +1834,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
+                            // a host weight whose copy the application places in its own memory (not allocated here)
+                            if (sched->callback_place != NULL && sched->n_copies == 1 && ggml_backend_sched_is_host_weight(src) &&
+                                    !sched->callback_place(backend, src, tensor_copy, sched->callback_place_user_data)) {
+                                tensor_copy->buffer = NULL;
+                                tensor_copy->data   = NULL;
+                            }
                             if (sched->n_copies > 1) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
@@ -2156,6 +2183,42 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// wait for the asynchronous host to device copies, before host memory they may read is written
+static void ggml_backend_sched_wait_h2d(ggml_backend_sched_t sched) {
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->h2d_pending[b]) {
+            ggml_backend_event_synchronize(sched->h2d_events[b]);
+            sched->h2d_pending[b] = false;
+        }
+    }
+}
+
+const void * ggml_backend_sched_get_prefetched(ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (tensor == NULL || tensor->data == NULL || !ggml_is_contiguous(tensor)) {
+        return NULL;
+    }
+    const struct ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    for (int i = 0; i < sched->n_prefetched; i++) {
+        struct ggml_tensor * in = sched->prefetched[i];
+        const struct ggml_tensor * in_base = in->view_src ? in->view_src : in;
+        if (in_base != base || !ggml_is_contiguous(in)) {
+            continue;
+        }
+        const char * a = (const char *) in->data;
+        const char * t = (const char *) tensor->data;
+        if (t < a || t + ggml_nbytes(tensor) > a + ggml_nbytes(in)) {
+            continue;
+        }
+        struct ggml_tensor * cpy = tensor_copy(in, sched->splits[sched->prefetch_split].backend_id, sched->cur_copy);
+        if (cpy == NULL || cpy->data == NULL) {
+            return NULL;
+        }
+        ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+        return (const char *) cpy->data + (t - a);
+    }
+    return NULL;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
@@ -2175,7 +2238,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    // with GGML_SCHED_ASYNC_H2D the results of CPU splits take the event path below (no synchronize of the split backend),
+    // this path is then only for the inputs of the user
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            (!sched->h2d_async || (input->flags & GGML_TENSOR_FLAG_INPUT)) &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
@@ -2209,6 +2275,25 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         ggml_backend_synchronize(input_backend);
+        // a result of a CPU split in host memory: copy without waiting for the copy, the host memory is not written until the
+        // copy is done (ggml_backend_sched_wait_h2d), the split backend reads it in stream order
+        if (sched->h2d_async && split_backend->iface.set_tensor_async != NULL &&
+                ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer) &&
+                input_cpy->buffer != NULL && !ggml_backend_buffer_is_host(input_cpy->buffer) &&
+                ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy)) {
+            if (!sched->h2d_tried[split_backend_id]) {
+                sched->h2d_tried[split_backend_id]  = true;
+                sched->h2d_events[split_backend_id] = ggml_backend_event_new(split_backend->device);
+            }
+            if (sched->h2d_events[split_backend_id] != NULL) {
+                // the split backend has finished using input_cpy: waited for above (event wait or synchronize, in stream order)
+                ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                ggml_backend_event_record(sched->h2d_events[split_backend_id], split_backend);
+                sched->h2d_pending[split_backend_id] = true;
+                return false;
+            }
+        }
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
@@ -2269,6 +2354,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             return;
         }
 
+        ggml_backend_sched_wait_h2d(sched);
         ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
         sched->prefetched[sched->n_prefetched++] = input;
     }
@@ -2290,6 +2376,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        // a CPU split writes host memory, its inputs and results
+        if (ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ggml_backend_sched_wait_h2d(sched);
+        }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2391,6 +2482,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
 
     sched->debug_realloc = 0;
+    {
+        const char * v = getenv("GGML_SCHED_ASYNC_H2D");
+        sched->h2d_async = v ? atoi(v) : 1;
+    }
 #ifdef GGML_SCHED_NO_REALLOC
     sched->debug_realloc = 1;
 #endif
@@ -2460,6 +2555,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->h2d_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
@@ -2570,6 +2666,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
+        sched->h2d_pending[i] = false;
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
@@ -2583,6 +2680,12 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_place_callback(ggml_backend_sched_t sched, ggml_backend_sched_place_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_place = callback;
+    sched->callback_place_user_data = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
