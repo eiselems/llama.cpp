@@ -27,7 +27,12 @@ prompt of 1k/32k/128k/240k tokens, 600 greedy tokens after each). Table: [progre
 Rejected or measured only:
 
 - The 250k pi run that was OOM-killed at ~239k (22 GB cap): RAM stays at ~15 GB over a growing 156k-175k conversation
-  with the default prompt cache and checkpoints, so neither caused it (vision on the CPU is the next suspect).
+  with the default prompt cache and checkpoints. With vision on (150k text, then 6 turns with a screenshot each), the
+  server's anonymous RSS grows 14.3 -> 15.2 GiB, ~0.16 GiB per image turn: two context checkpoints of 48.7 MiB each
+  (max 32 = 1.5 GiB) plus the rest of the image turn. Vision is not a leak. Not reproduced yet: the prompt cache
+  (`--cache-ram`, 8 GiB by default) saves the whole slot state (~2.3 GiB at 239k) to RAM when another conversation
+  (e.g. a title or compaction request) takes the slot; 15 + 1.5 + a few saved states reaches 22 GB. Next suspect:
+  run pi with `--cache-ram 2048` or lower.
 - Decode attention: a lazy softmax rescale (only when the maximum changes) is 5 % slower (divergent groups, less ILP);
   4 or more blocks per SM spill registers (2.3-7 ms).
 - Prefill attention at long contexts (`tests/bench-fattn-prefill-q4.cpp`, 2048 queries): 150 ms at 128k, 278 ms at 240k,
