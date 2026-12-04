@@ -52,7 +52,7 @@ text { font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fil
 
 def nice_max(v):
     for mag in (1, 10, 100, 1000, 10000):
-        for step in (1, 1.25, 1.5, 2, 2.5, 5):
+        for step in (1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5):
             if step*mag >= v*1.08:
                 return step*mag
     return v*1.1
