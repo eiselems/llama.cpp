@@ -804,6 +804,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
+    // the q4_0 decode kernel reads K/V in place: no f16 copies (1000 MiB at 256k cells otherwise)
+    if (ggml_cuda_fattn_dec_q4_applies(dst)) {
+        return ggml_nbytes(dst);
+    }
+
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
     bool need_f16_K = false;
