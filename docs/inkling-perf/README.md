@@ -1,4 +1,4 @@
-# Inkling-2-Mini perf log (fork branches `inkling-2-perf-improvement`, `inkling-2-perf-merge`)
+# Inkling-2-Mini perf log (fork branches `inkling-2-perf-improvement`, `inkling-2-perf-merge`, `inkling-250k`)
 
 RTX 3070 8 GB, Ryzen 5 5600X, 32 GB RAM. Unsloth `Inkling-2-Mini-UD-Q4_K_M`, 32k ctx, experts in RAM.
 Rows S0-S12: `scripts/inkling-bench.sh` (one repeated prompt, 128 tokens, single sample). Rows from B10 on:
@@ -6,6 +6,31 @@ Rows S0-S12: `scripts/inkling-bench.sh` (one repeated prompt, 128 tokens, single
 greedy correctness gate, long-context needle check, control/candidate/control interleaving). Only rows that pass the
 checks are recorded. Full experiment log and status: [PLAN.md](PLAN.md); ceilings: [THEORY.md](THEORY.md), re-measured on S32 in
 [THEORY-v2.md](THEORY-v2.md).
+
+## 250k context: KV mapped on demand, pipelined decode attention (2026-12-03/04, branch `inkling-250k`)
+
+![250k progress](progress-250k.svg)
+
+A profile of the 250k launcher (`-c 256000`) showed that the context length that is reserved costs more than the context
+that is used: the q4_0 KV cache of the 8 full-attention layers takes 2.25 GiB of VRAM from the start, the MoE cache gets
+809 MiB instead of 3,111 MiB (hit rate 48 % instead of 81 %), and decode after a 1k prompt drops from 46.5 to 33.5 t/s.
+At 240k, the q4_0 decode attention kernel took 15.5 ms per token (1.9 ms per full-attention layer, ~145 GB/s, a third of
+the memory bandwidth). Scripts and raw results: `~/eval-runs-20261122-inkling/kvprof/` (`b250.sh`: guarded server, one
+prompt of 1k/32k/128k/240k tokens, 600 greedy tokens after each). Table: [progress-250k-table.md](progress-250k-table.md).
+
+| step | change (env) | result |
+|---|---|---|
+| L1 | `LLAMA_KV_LAZY=1`: caches of >= 65536 cells get a CUDA buffer that reserves address space and maps 2 MiB granules on demand (zeroed). Before each decode, the cells the batch can use are mapped (chunks of 16384 cells, one chunk ahead); if the device lacks the memory, the MoE cache is rebuilt smaller first. When far fewer cells are used than mapped (a new short conversation), they are unmapped and the MoE cache grows back | MoE cache 2,741 MiB at the start. Decode 1k / 32k / 128k / 240k: 33.2 / 31.0 / 26.2 / 21.9 -> **45.7 / 40.0 / 30.2 / 21.6** t/s. At 240k the cache is as small as before (the KV needs the memory), so no gain there. Retrieval 3/3 at 100k and 188k |
+| L2 = M2 | `GGML_CUDA_FATTN_DEC_Q4_PIPE=8192 GGML_CUDA_FATTN_DEC_Q4_BPS=12 GGML_CUDA_FATTN_DEC_Q4_MINC=256`: from 8192 cells on, the decode attention kernel loads the next cell (raw q4_0 bytes, mask, position) before it computes the current one, at 3 blocks per SM, 12 blocks per SM of work, >= 256 cells per block | `tests/bench-fattn-dec-q4.cpp` at 240k: 1.92 -> **1.13 ms** per layer (144 -> 245 GB/s), same error vs the CPU backend. 250k launcher: **44.5 / 41.0 / 32.1 / 23.9** t/s (+9 % at 240k, +6 % at 128k vs L1). 32k chart (M2): +1.0 % decode, +1.4 % after 25.7k; with the new kernel also below 8k cells, decode after 1k was 2 % slower |
+
+Rejected or measured only:
+
+- The 250k pi run that was OOM-killed at ~239k (22 GB cap): RAM stays at ~15 GB over a growing 156k-175k conversation
+  with the default prompt cache and checkpoints, so neither caused it (vision on the CPU is the next suspect).
+- Decode attention: a lazy softmax rescale (only when the maximum changes) is 5 % slower (divergent groups, less ILP);
+  4 or more blocks per SM spill registers (2.3-7 ms).
+- Prefill attention at long contexts (`tests/bench-fattn-prefill-q4.cpp`, 2048 queries): 150 ms at 128k, 278 ms at 240k,
+  21.7 TFLOPS in `flash_attn_ext_f16` (dequantization 1 %). F16 accumulation does not change it. Not changed.
 
 ## M1: merged with upstream master 918fe468d (2026-11-29, branch `inkling-2-perf-merge`, S41, 3 interleaved rounds)
 
