@@ -26,13 +26,16 @@ prompt of 1k/32k/128k/240k tokens, 600 greedy tokens after each). Table: [progre
 
 Rejected or measured only:
 
-- The 250k pi run that was OOM-killed at ~239k (22 GB cap): RAM stays at ~15 GB over a growing 156k-175k conversation
-  with the default prompt cache and checkpoints. With vision on (150k text, then 6 turns with a screenshot each), the
-  server's anonymous RSS grows 14.3 -> 15.2 GiB, ~0.16 GiB per image turn: two context checkpoints of 48.7 MiB each
-  (max 32 = 1.5 GiB) plus the rest of the image turn. Vision is not a leak. Not reproduced yet: the prompt cache
-  (`--cache-ram`, 8 GiB by default) saves the whole slot state (~2.3 GiB at 239k) to RAM when another conversation
-  (e.g. a title or compaction request) takes the slot; 15 + 1.5 + a few saved states reaches 22 GB. Next suspect:
-  run pi with `--cache-ram 2048` or lower.
+- Prompt cache + lazy KV (fixed in the commit after L3): with `--cache-ram` on (default 8 GiB), a 200k conversation, a
+  short unrelated request (the 200k slot state, 1.8 GiB, is saved to RAM and the KV cells are unmapped, the MoE cache
+  grows back) and the 200k conversation again: the restore wrote the cells without freeing device memory first,
+  `ggml_cuda_lazy_map_or_abort` aborted and the core dump went past the 24 GB scope (OOM kill). A state restore now calls
+  the same preparation as a decode (MoE cache 2969 -> 1049 MiB for the cells, regrown afterwards); 3 cycles at 200k pass,
+  RSS 13.8-15.8 GiB. Free VRAM drops ~30 MiB per cycle (MoE cache 2969 -> 2938 -> 2911 MiB), not chased.
+- RAM with vision on (150k text, then 6 turns with a screenshot each): anonymous RSS 14.3 -> 15.2 GiB, ~0.16 GiB per
+  image turn, mostly two context checkpoints of 48.7 MiB each (max 32 = 1.5 GiB). No leak. The pi run that was
+  OOM-killed at ~239k (22 GB cap, before lazy KV) is not explained by this: 15 + 1.5 GiB of checkpoints + saved prompt
+  states (~2.3 GiB each at 239k, up to 8 GiB) can reach 22 GB, so `--cache-ram 4096` is a safe setting for pi.
 - Decode attention: a lazy softmax rescale (only when the maximum changes) is 5 % slower (divergent groups, less ILP);
   4 or more blocks per SM spill registers (2.3-7 ms).
 - Prefill attention at long contexts (`tests/bench-fattn-prefill-q4.cpp`, 2048 queries): 150 ms at 128k, 278 ms at 240k,

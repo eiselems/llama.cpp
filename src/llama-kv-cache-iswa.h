@@ -81,6 +81,7 @@ public:
     size_t lazy_need(uint32_t n_tokens) const override;
     bool   lazy_reserve(uint32_t n_tokens) override;
     size_t lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) override;
+    void   lazy_set_prepare(std::function<bool(uint32_t)> fn) override;
 
     // state write/load
 

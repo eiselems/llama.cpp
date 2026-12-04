@@ -634,6 +634,11 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        // LLAMA_KV_LAZY: a state restore maps its cells the way a decode does
+        if (memory) {
+            memory->lazy_set_prepare([this](uint32_t n_tokens) { return lazy_kv_prepare(n_tokens); });
+        }
+
         if (moe_cache_auto && !model.no_alloc()) {
             moe_cache_auto_mode = true;
             // LLAMA_KV_LAZY: map the first chunk of KV cells before the cache takes the free memory
