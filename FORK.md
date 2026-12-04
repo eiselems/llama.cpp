@@ -85,13 +85,10 @@ No pushes, PRs, issues, comments or PR texts to ggml-org/llama.cpp from this for
 
 ## Current work (2026-12)
 
-Qwen4-35B-A3B (arch `qwen4exp`) on upstream + measured ports from `archive/inkling-250k`, in this order:
-1. MoE cache extras: auto size (`--moe-cache-mib auto`, `--moe-cache-margin-mib`), async fill, prefetch skip, dedup
-2. Expert prefetch / staging slots (`LLAMA_EXPERT_PREFETCH*`), padding fix
-3. Fewer host syncs in MoE decode, q8_1 input reuse, host buffers on huge pages
-4. q4_0 single-token decode attention (`GGML_CUDA_FATTN_DEC_Q4*`, pipelined, no f16 scratch)
-5. Lazy KV (`LLAMA_KV_LAZY`) for Qwen4's hybrid cache (`llama-memory-hybrid-idx`)
-6. Qwen4: sparse QSA decode (gather the top-2048 cells instead of a dense mask), smaller compute buffer at long context
+Qwen4-35B-A3B (arch `qwen4exp`) on this machine, climbing from upstream. On the user's machine:
+- `~/qwen4llamacpp-improvements.md`: handoff brief - goal, numbers to beat, findings and ruled-out ideas, climb backlog
+  (S0-S5). Read it before working on Qwen4 speed; do one backlog step at a time and update it afterwards.
+- `~/qwen4-bench/bench.sh` (+ README): the only way to benchmark (guarded, fixed settings, presets q32/q128/q200).
 
 Inkling-only work (attention bias kernels K1/K3/K10, Inkling 2 graph/fusion, SiTU) stays in `archive/inkling-250k`
 until it is ported as its own commits.
