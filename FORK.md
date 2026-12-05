@@ -90,6 +90,17 @@ Qwen4-35B-A3B (arch `qwen4exp`) on this machine, climbing from upstream. On the 
   (S0-S5). Read it before working on Qwen4 speed; do one backlog step at a time and update it afterwards.
 - `~/qwen4-bench/bench.sh` (+ README): the only way to benchmark (guarded, fixed settings, presets q32/q128/q200).
 
+- `~/qwen4-bench/trace.sh` + `moe-sim.py`: record an expert-routing trace (LLAMA_MOE_CACHE_TRACE) of long chats and replay
+  it offline through upstream's cache logic (half-life, cache size, Belady bound) without benchmarking each idea.
+
+Rejected 2026-12-05 (`try/*` branches, numbers in the last commit message or brief section 5):
+- `try/lazy-kv`: Inkling's LLAMA_KV_LAZY + indexer cache: only ~600 MiB freed at 128k, cold MoE cache rebuilds cost 4-9 %.
+- `try/moe-cache-fuse`: MoE cache views before the expert matmuls, so the CUDA gate+up+glu fusion applies with
+  `--moe-cache` (it never did); the fused IQ4_XS MUL_MAT_ID kernel is slower on the 3070 (net ~-1 %).
+- `try/pr33707`, `try/pr33473`, `try/pr-combo`: open upstream PRs, +1-2 % (noise).
+- Launcher flag kept: `--backend-sampling` (+3.6 % decode). `-ub 4096`: prefill +33 %, decode -6 %; loses for agent
+  workloads (replayed 3 weeks of the user's Claude Code token usage: +4.9 % total time), not used.
+
 Inkling-only work (attention bias kernels K1/K3/K10, Inkling 2 graph/fusion, SiTU) stays in `archive/inkling-250k`
 until it is ported as its own commits.
 
