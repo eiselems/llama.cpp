@@ -2595,6 +2595,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    // the views of the cached experts become graph nodes before their first use; added here, they precede the expert matmuls,
+    // so that the backends still see gate, up and glu as adjacent nodes and can fuse them
+    if (cache.slots != nullptr) {
+        for (ggml_tensor * w : { gate_exps, up_exps, gate_up_exps, down_exps }) {
+            if (ggml_tensor * v = w ? moe_cache->get_experts(w) : nullptr) {
+                ggml_build_forward_expand(gf, v);
+            }
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
