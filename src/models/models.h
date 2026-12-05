@@ -3191,6 +3191,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
+                    ggml_tensor * kv_rows, // LLAMA_QSA_ROWS: sel is the mask over these rows, else over all cells
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
@@ -3227,6 +3228,25 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il);
+
+        // QSA indexer: the top pools of each token [n_top_pool, n_tokens] and their scores [n_pool, n_tokens]
+        ggml_tensor * build_qsa_top_k(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il,
+                    ggml_tensor ** score_out);
+
+        // LLAMA_QSA_ROWS, one token: the selected cells as a flash attention row list [n_rows, 1] I32, padded to a
+        // multiple of 256 with -1 rows, and its mask [n_rows, 1] f16 (0 = selected, -inf = dead or padding)
+        ggml_tensor * build_qsa_rows(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il,
+                    ggml_tensor ** mask_out);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
