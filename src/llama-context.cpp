@@ -909,6 +909,10 @@ bool llama_context::lazy_kv_prepare(uint32_t n_tokens) {
 
     // a much shorter context than before (new conversation): give the unused cells back to the MoE cache
     const size_t need0 = memory->lazy_need(n_tokens);
+    // single-token decodes skip the trim: it needs an idle device (a sync per token), and a new conversation starts with a prompt batch
+    if (need0 == 0 && n_tokens == 1) {
+        return true;
+    }
     if (need0 == 0 && moe_cache && moe_cache_auto) {
         synchronize();
         const size_t freed = memory->lazy_trim_to(n_tokens, 4);

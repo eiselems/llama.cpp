@@ -239,6 +239,18 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
     }
 }
 
+size_t llama_memory_hybrid_idx::lazy_need(uint32_t n_tokens) const {
+    return llama_memory_hybrid::lazy_need(n_tokens) + (mem_idx ? mem_idx->lazy_need(n_tokens) : 0);
+}
+
+bool llama_memory_hybrid_idx::lazy_reserve(uint32_t n_tokens) {
+    return llama_memory_hybrid::lazy_reserve(n_tokens) && (!mem_idx || mem_idx->lazy_reserve(n_tokens));
+}
+
+size_t llama_memory_hybrid_idx::lazy_trim_to(uint32_t n_tokens, uint32_t min_chunks) {
+    return llama_memory_hybrid::lazy_trim_to(n_tokens, min_chunks) + (mem_idx ? mem_idx->lazy_trim_to(n_tokens, min_chunks) : 0);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 
