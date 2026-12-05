@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -818,16 +819,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
-ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_pooled(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
-        ggml_tensor *                           inp_pos,
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
-    const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
     const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
     const int64_t n_new   = inp_kpool->n_new;
@@ -869,6 +868,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
+
+    return pooled;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *                 inp_kpool,
+        ggml_tensor *                           cur,
+        ggml_tensor *                           inp_pos,
+        int                                     il) {
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    const int64_t kpool   = inp_kpool->kpool;
+    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+
+    ggml_tensor * pooled = build_qsa_pooled(mctx_hyb, inp_kpool, cur, il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
@@ -1015,6 +1030,99 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
+ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_chunked(
+        llm_graph_input_attn_kv * inp,
+        llm_graph_input_kpool *   inp_kpool,
+        ggml_tensor *             pooled,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        float                     kq_scale,
+        int                       il,
+        int64_t                   n_chunk) {
+    if (inp->self_k_rot[il]) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto * mctx_cur = inp->mctx;
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    GGML_ASSERT(k->ne[3] == 1);
+
+    // indexer queries of all tokens, as in build_qsa_sel
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    ggml_tensor * qi = build_lora_mm(model.layers[il].index_q_proj, cur);
+    qi = ggml_reshape_3d(ctx0, qi, idx_dim, n_idx_h, n_tokens);
+    qi = build_norm(qi, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+    qi = build_rope(qi, inp_pos, il);
+    cb(qi, "indexer_q", il);
+
+    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+
+    const int64_t n_pool     = inp_kpool->pool_cells->ne[0];
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / inp_kpool->kpool);
+    ggml_tensor * pool_mask  = inp_kpool->pool_mask;
+    ggml_tensor * tail_idxs  = inp_kpool->tail_idxs;
+    ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, inp_kpool->n_kv), 0.0f);
+
+    // each chunk is expanded before the next, so its score and mask are freed before the next chunk allocates
+    ggml_tensor * out = nullptr;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += n_chunk) {
+        const int64_t nt = std::min(n_chunk, n_tokens - t0);
+
+        ggml_tensor * qi_c   = ggml_view_3d(ctx0, qi, idx_dim, n_idx_h, nt, qi->nb[1], qi->nb[2], t0*qi->nb[2]);
+        ggml_tensor * w_c    = ggml_view_2d(ctx0, weights, n_idx_h, nt, weights->nb[1], t0*weights->nb[1]);
+        ggml_tensor * pm_c   = ggml_view_2d(ctx0, pool_mask, n_pool, nt, pool_mask->nb[1], t0*pool_mask->nb[1]);
+        ggml_tensor * tail_c = ggml_view_2d(ctx0, tail_idxs, tail_idxs->ne[0], nt, tail_idxs->nb[1], t0*tail_idxs->nb[1]);
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, qi_c, pooled, w_c, pm_c);
+        cb(score, "indexer_score", il);
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool);
+        cb(top_k, "indexer_top_k", il);
+        ggml_tensor * sel = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, tail_c);
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        cb(sel, "indexer_sel", il);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], nt, 1, 1);
+
+        ggml_tensor * q_c = ggml_view_3d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], nt, q_cur->nb[1], q_cur->nb[2], t0*q_cur->nb[2]);
+        ggml_tensor * o = build_attn_mha(q_c, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
+        // the flash attention output also holds its f16 K/V scratch (backend alloc size): copy it out so that is freed now
+        o = ggml_cont(ctx0, o);
+        ggml_build_forward_expand(gf, o);
+
+        out = out ? ggml_concat(ctx0, out, o, 1) : o;
+    }
+    cb(out, "kqv_out", il);
+
+    if (inp->self_v_rot[il]) {
+        out = llama_mul_mat_hadamard(ctx0, out, inp->self_v_rot[il]);
+    }
+
+    return out;
+}
+
+// LLAMA_QSA_CHUNK=N: QSA chunk size at n_kv = n_ctx (it grows as n_ctx/n_kv at a smaller n_kv), 0 = off (default)
+static int64_t qsa_chunk_tokens() {
+    static const int64_t n = [] {
+        const char * env = getenv("LLAMA_QSA_CHUNK");
+        return env ? std::max<int64_t>(0, atoll(env)) : int64_t(0);
+    }();
+    return n;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1028,7 +1136,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+    // the compute buffer is reserved for n_kv = n_ctx: at a smaller n_kv the same memory holds larger chunks
+    const int64_t n_chunk_min = qsa_chunk_tokens();
+    const int64_t n_chunk     = qsa ? n_chunk_min * std::max<int64_t>(1, (int64_t) cparams.n_ctx / std::max<int64_t>(1, inp_kpool->n_kv)) : 0;
+    const bool chunked = qsa && n_chunk > 0 && n_tokens > n_chunk && cparams.fused_top_k_mask && (cparams.kv_unified || cparams.n_seq_max == 1);
+    ggml_tensor * inp_attn = cur;
+
+    ggml_tensor * sel    = qsa && !chunked ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+    ggml_tensor * pooled = chunked ? build_qsa_pooled(mctx_hyb, inp_kpool, cur, il) : nullptr;
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1071,7 +1186,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (chunked) {
+        cur = build_attn_qsa_chunked(inp, inp_kpool, pooled, inp_attn, inp_pos, Qcur, Kcur, Vcur, kq_scale, il, n_chunk);
+    } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,
